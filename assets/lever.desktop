@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lever
+GenericName=AppImage Manager
+Comment=Integrate AppImages and keep them updated
+Exec=lever-gui
+Icon=lever
+Terminal=false
+Categories=Utility;System;
+Keywords=appimage;app;update;desktop;
+StartupWMClass=lever-gui

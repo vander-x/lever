@@ -1,0 +1,6 @@
+/target
+/STATUS.md
+*.AppImage
+apps.json
+*.log
+.env

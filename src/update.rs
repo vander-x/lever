@@ -1,0 +1,533 @@
+//! Atualização de AppImages via X-AppImage-UpdateInformation (GitHub releases).
+
+use crate::state::AppRecord;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+#[derive(Debug, Clone)]
+pub struct GhSource {
+    pub owner: String,
+    pub repo: String,
+    pub tag: String,
+    pub pattern: String,
+}
+
+pub fn parse_update_info(info: &str) -> Option<GhSource> {
+    let parts: Vec<&str> = info.split('|').collect();
+    if parts.len() < 4 || parts[0] != "gh-releases-zsync" {
+        return None;
+    }
+    Some(GhSource {
+        owner: parts[1].to_string(),
+        repo: parts[2].to_string(),
+        tag: parts[3].to_string(),
+        pattern: parts
+            .get(4)
+            .map(|p| p.trim_end_matches(".zsync").to_string())
+            .unwrap_or_default(),
+    })
+}
+
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_match = 0usize;
+
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            star_match = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            star_match += 1;
+            ni = star_match;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    assets: Vec<GhAsset>,
+}
+
+/// Compara versões ignorando prefixo `v` e caixa.
+pub fn versions_equal(a: &str, b: &str) -> bool {
+    fn norm(v: &str) -> String {
+        v.trim()
+            .trim_start_matches(['v', 'V'])
+            .trim()
+            .to_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+/// Última tag de release, lida do HTML (não consome cota da API).
+fn latest_tag(owner: &str, repo: &str) -> Result<String> {
+    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+    let mut res = ureq::get(&url)
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .with_context(|| format!("consultar {url}"))?;
+    let page = res.body_mut().read_to_string()?;
+    page.split("/releases/tag/")
+        .skip(1)
+        .filter_map(|rest| {
+            rest.split(|c: char| c == '"' || c == '\'' || c == '<' || c == ' ')
+                .next()
+        })
+        .find(|t| !t.is_empty() && !t.contains('*') && t.len() < 64)
+        .map(|t| t.to_string())
+        .context("tag não encontrada na página de releases")
+}
+
+/// Nomes dos assets de uma release (HTML de expanded_assets).
+fn list_assets(owner: &str, repo: &str, tag: &str) -> Result<Vec<String>> {
+    let url = format!("https://github.com/{owner}/{repo}/releases/expanded_assets/{tag}");
+    let mut res = ureq::get(&url)
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .with_context(|| format!("listar assets: {url}"))?;
+    let html = res.body_mut().read_to_string()?;
+    Ok(html
+        .split("/releases/download/")
+        .skip(1)
+        .filter_map(|chunk| {
+            let path = chunk.split('"').next()?;
+            path.rsplit('/').next().map(|s| s.to_string())
+        })
+        .collect())
+}
+
+/// Consulta a última versão disponível sem baixar.
+pub fn latest_version(rec: &AppRecord) -> Result<String> {
+    let info = rec
+        .update_info
+        .as_deref()
+        .context("app sem informação de atualização")?;
+    let src = parse_update_info(info).context("formato de update não suportado")?;
+    latest_tag(&src.owner, &src.repo)
+}
+
+/// Retorna Some(nova versão) se atualizou, None se já está atualizado.
+pub fn check_and_update(rec: &AppRecord) -> Result<Option<String>> {
+    let info = rec
+        .update_info
+        .as_deref()
+        .context("app sem X-AppImage-UpdateInformation")?;
+    let src = parse_update_info(info)
+        .context("formato de update não suportado (só gh-releases-zsync por enquanto)")?;
+
+    let tag = latest_tag(&src.owner, &src.repo)?;
+    if versions_equal(&tag, &rec.version) {
+        return Ok(None);
+    }
+
+    let pattern = if src.pattern.is_empty() {
+        "*.AppImage".to_string()
+    } else {
+        src.pattern.clone()
+    };
+    let assets = list_assets(&src.owner, &src.repo, &tag)?;
+    let asset = assets
+        .iter()
+        .find(|a| wildcard_match(&pattern, a))
+        .with_context(|| {
+            format!(
+                "nenhum asset casou com '{pattern}' na release {tag} (assets: {})",
+                assets.len()
+            )
+        })?;
+
+    let url = format!(
+        "https://github.com/{}/{}/releases/download/{}/{}",
+        src.owner, src.repo, tag, asset
+    );
+    let res = ureq::get(&url)
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .with_context(|| format!("baixar {url}"))?;
+    let expected_len = res
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let bytes = res
+        .into_body()
+        .with_config()
+        .limit(2_000_000_000)
+        .read_to_vec()?;
+
+    verify_download(
+        &bytes,
+        expected_len,
+        &src.owner,
+        &src.repo,
+        &tag,
+        asset,
+        &assets,
+    )?;
+
+    let tmp = format!("{}.new", rec.appimage_path);
+    fs::write(&tmp, &bytes)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&tmp, &rec.appimage_path)?;
+
+    Ok(Some(tag))
+}
+
+/// SHA-1 em hex (zsync usa SHA-1 no cabeçalho).
+fn sha1_hex(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Extrai o `SHA-1: <40 hex>` do cabeçalho de um arquivo .zsync.
+fn zsync_sha1(z: &[u8]) -> Option<String> {
+    let needle = b"SHA-1:";
+    let i = z.windows(needle.len()).position(|w| w == needle)?;
+    let rest = &z[i + needle.len()..];
+    let hex: String = rest
+        .iter()
+        .skip_while(|b| **b == b' ')
+        .take_while(|b| b.is_ascii_hexdigit())
+        .map(|b| *b as char)
+        .collect();
+    (hex.len() == 40).then_some(hex)
+}
+
+/// Confere que o download é um AppImage (ELF), não veio truncado e,
+/// quando a release publica `.zsync`, que o SHA-1 bate.
+fn verify_download(
+    bytes: &[u8],
+    expected_len: Option<u64>,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    assets: &[String],
+) -> Result<()> {
+    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+        bail!("download não é um AppImage (assinatura ELF ausente)");
+    }
+    if let Some(n) = expected_len {
+        if n != bytes.len() as u64 {
+            bail!(
+                "download incompleto: {} de {} bytes",
+                bytes.len(),
+                n
+            );
+        }
+    }
+    let zsync = format!("{asset}.zsync");
+    if assets.iter().any(|a| a == &zsync) {
+        let url = format!(
+            "https://github.com/{owner}/{repo}/releases/download/{tag}/{zsync}"
+        );
+        let mut res = ureq::get(&url)
+            .header("User-Agent", "lever/0.1")
+            .call()
+            .with_context(|| format!("baixar {url}"))?;
+        let z = res.body_mut().read_to_vec()?;
+        let want = zsync_sha1(&z).context(".zsync sem SHA-1 no cabeçalho")?;
+        let got = sha1_hex(bytes);
+        if !got.eq_ignore_ascii_case(&want) {
+            bail!("SHA-1 do download não confere (esperado {want}, obtido {got})");
+        }
+    }
+    Ok(())
+}
+
+// ---------- detecção automática da fonte ----------
+
+#[derive(Deserialize)]
+struct SearchRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct SearchResult {
+    items: Vec<SearchRepo>,
+}
+
+#[derive(Deserialize, Serialize, Default)]
+struct DetectCache {
+    /// id do app -> "dono/repo"
+    repos: std::collections::BTreeMap<String, String>,
+    /// "dono/repo" -> (tag, nome do asset)
+    assets: std::collections::BTreeMap<String, (String, String)>,
+}
+
+fn cache_path() -> std::path::PathBuf {
+    crate::install::home().join(".cache/lever/detect.json")
+}
+
+impl DetectCache {
+    fn load() -> Self {
+        std::fs::read_to_string(cache_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) {
+        if let Some(d) = cache_path().parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(cache_path(), s);
+        }
+    }
+}
+
+fn normalize(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Nome de asset -> glob, trocando o primeiro bloco numérico por `*`.
+fn globify(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let start = bytes.iter().position(|b| b.is_ascii_digit());
+    match start {
+        Some(s) => {
+            let mut end = s;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            format!("{}*{}", &name[..s], &name[end..])
+        }
+        None => name.to_string(),
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn gh_get(url: &str) -> Result<String> {
+    let mut req = ureq::get(url).header("User-Agent", "lever/0.1");
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.is_empty() {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+    }
+    let mut res = req.call().with_context(|| format!("GET {url}"))?;
+    Ok(res.body_mut().read_to_string()?)
+}
+
+/// Busca o repositório pelo nome (cacheado; 1 requisição de search por app).
+fn find_repo(cache: &mut DetectCache, id: &str, name: &str) -> Option<String> {
+    if let Some(r) = cache.repos.get(id) {
+        return Some(r.clone());
+    }
+    let q = name.split(" (").next().unwrap_or(name).trim().to_string();
+    if q.is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://api.github.com/search/repositories?q={}+in:name&sort=stars&per_page=5",
+        urlencode(&q)
+    );
+    let body = match gh_get(&url) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("aviso: busca no GitHub falhou ({e:#})");
+            return None;
+        }
+    };
+    let found: SearchResult = serde_json::from_str(&body).ok()?;
+    let target = normalize(id);
+    let qn = normalize(&q);
+    for repo in &found.items {
+        let Some((_, repo_name)) = repo.full_name.split_once('/') else {
+            continue;
+        };
+        let rn = normalize(repo_name);
+        if rn == target || rn == qn {
+            cache.repos.insert(id.to_string(), repo.full_name.clone());
+            return Some(repo.full_name.clone());
+        }
+    }
+    None
+}
+
+/// Lê a última release e o asset AppImage via HTML (não consome cota da API).
+fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)> {
+    if let Some(a) = cache.assets.get(repo) {
+        return Some(a.clone());
+    }
+    let latest = format!("https://github.com/{repo}/releases/latest");
+    let page = ureq::get(&latest)
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    // o HTML final contém /releases/tag/<tag>
+    let tag = page
+        .split("/releases/tag/")
+        .skip(1)
+        .filter_map(|rest| {
+            rest.split(|c: char| c == '"' || c == '\'' || c == '<' || c == ' ')
+                .next()
+        })
+        .find(|t| !t.is_empty() && !t.contains('*') && t.len() < 64)
+        .unwrap_or("")
+        .to_string();
+    if tag.is_empty() {
+        return None;
+    }
+    let html = ureq::get(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let mut asset = None;
+    for chunk in html.split("/releases/download/").skip(1) {
+        let path = chunk.split('"').next().unwrap_or("");
+        let name = path.rsplit('/').next().unwrap_or("");
+        let n = name.to_lowercase();
+        if n.ends_with(".appimage") && !n.contains("aarch64") && !n.contains("arm") {
+            asset = Some(name.to_string());
+            break;
+        }
+    }
+    let asset = asset?;
+    let pair = (tag, asset);
+    cache.assets.insert(repo.to_string(), pair.clone());
+    Some(pair)
+}
+
+/// Descobre dono/repo e pattern a partir do nome do app.
+pub fn auto_detect(id: &str, name: &str) -> Result<Option<GhSource>> {
+    let mut cache = DetectCache::load();
+    let Some(repo) = find_repo(&mut cache, id, name) else {
+        cache.save();
+        return Ok(None);
+    };
+    cache.save();
+    let Some((_tag, asset)) = latest_asset(&mut cache, &repo) else {
+        cache.save();
+        return Ok(None);
+    };
+    cache.save();
+    let (owner, repo_name) = repo.split_once('/').unwrap();
+    Ok(Some(GhSource {
+        owner: owner.to_string(),
+        repo: repo_name.to_string(),
+        tag: "latest".into(),
+        pattern: globify(&asset),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gh_info() {
+        let s = parse_update_info(
+            "gh-releases-zsync|storytold|anicraft|latest|anicraft-*.AppImage.zsync",
+        )
+        .unwrap();
+        assert_eq!(s.owner, "storytold");
+        assert_eq!(s.pattern, "anicraft-*.AppImage");
+    }
+
+    #[test]
+    fn glob_matches() {
+        assert!(wildcard_match("anicraft-*-linux-x86_64.AppImage", "anicraft-0.3.0-linux-x86_64.AppImage"));
+        assert!(!wildcard_match("anicraft-*", "artcraft-0.4.1.AppImage"));
+        assert!(wildcard_match("*.AppImage", "qualquer.AppImage"));
+    }
+
+    #[test]
+    fn versoes_equivalentes() {
+        assert!(versions_equal("v0.23.1", "0.23.1"));
+        assert!(versions_equal("0.23.2", "V0.23.2"));
+        assert!(!versions_equal("0.23.1", "0.23.2"));
+    }
+
+    #[test]
+    fn rejects_other_schemes() {
+        assert!(parse_update_info("zsync|http://x/y.zsync").is_none());
+    }
+
+    #[test]
+    fn sha1_conhecido() {
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn le_sha1_do_zsync() {
+        let z = b"zsync-0.6.2\nFilename: x.AppImage\nSHA-1: 0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(
+            zsync_sha1(z).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert!(zsync_sha1(b"sem hash").is_none());
+    }
+
+    #[test]
+    fn rejeita_download_que_nao_e_elf() {
+        let err = verify_download(b"<html>erro</html>", None, "o", "r", "v1", "a", &[]).unwrap_err();
+        assert!(err.to_string().contains("ELF"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod detect_tests {
+    use super::*;
+
+    #[test]
+    fn globify_substitui_versao() {
+        assert_eq!(
+            globify("anicraft-0.3.0-linux-x86_64.AppImage"),
+            "anicraft-*-linux-x86_64.AppImage"
+        );
+        assert_eq!(globify("app.AppImage"), "app.AppImage");
+    }
+
+    #[test]
+    fn normalize_ignora_caixa_e_pontuacao() {
+        assert_eq!(normalize("AniCraft"), "anicraft");
+        assert_eq!(normalize("cad_craft"), "cadcraft");
+    }
+}

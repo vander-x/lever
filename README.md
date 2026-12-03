@@ -1,0 +1,66 @@
+# Lever
+
+A native AppImage manager for Linux. It integrates `.AppImage` files into the desktop — launcher entry, icon, a fixed place to live — and keeps them updated from their upstream releases.
+
+Pure Rust with [iced](https://iced.rs) on wgpu. No GTK, no Python, no extraction binary to install.
+
+![Lever with a few AppImages integrated](assets/screenshot-list.png)
+
+## Why
+
+An AppImage is a single file, but a desktop wants more: an entry in the launcher, an icon, somewhere to keep it, and a way to know a new release exists. Lever does all of that in one window.
+
+- **Integrate** — reads the `.desktop` and icon out of the SquashFS image, writes a sanitized entry, and keeps the file in `~/AppImages` (configurable).
+- **Update** — reads the AppImage's own `X-AppImage-UpdateInformation`; when the field is missing, it finds the GitHub repository by name and confirms it publishes a Linux AppImage.
+- **Verify** — every download must be an ELF, match the server's length, and match the SHA-1 published in the release's `.zsync` before it replaces the previous binary.
+- **Get out of the way** — one window, one settings page, and a `lever` CLI for scripts.
+
+## Install
+
+From source (Rust 1.85+, edition 2024):
+
+```bash
+git clone https://github.com/vander-x/lever
+cd lever
+cargo build --release
+install -Dm755 target/release/lever ~/.local/bin/lever
+install -Dm755 target/release/lever-gui ~/.local/bin/lever-gui
+install -Dm644 assets/lever.desktop ~/.local/share/applications/lever.desktop
+install -Dm644 assets/lever.svg ~/.local/share/icons/hicolor/scalable/apps/lever.svg
+```
+
+Arch packaging is pending.
+
+Running the integrated AppImages needs `fuse2` (their runtime mounts itself); the window needs Wayland or X11 and a Vulkan driver. `./scripts/build-release.sh` builds without embedding the builder's home path and fails if one leaks into the binary.
+
+## Usage
+
+Open `lever-gui`, then drag an `.AppImage` into the window or press **Add**.
+
+```bash
+lever integrate ~/Downloads/App.AppImage   # launcher entry + move to ~/AppImages
+lever list                                 # name, version, update status
+lever check-all                            # ask upstream for the latest versions
+lever update <id>                          # download, verify, replace
+lever autodetect --apply                   # find GitHub sources for imported apps
+lever remove <id>                          # undo the integration
+```
+
+![Choosing the update source](assets/screenshot-source.png)
+
+![Settings](assets/screenshot-settings.png)
+
+## Updates and trust
+
+- All network access is HTTPS to `github.com`.
+- The update source is the AppImage's own update information. When it is missing, Lever searches GitHub for a repository whose name matches the app and only accepts one that publishes a Linux AppImage.
+- A download is written next to the old file and only replaces it after the ELF signature, the `Content-Length` and, when published, the `.zsync` SHA-1 all match. A mismatch aborts first.
+- No telemetry. What leaves the machine is the app/repository names sent to GitHub (update checks and source detection) and the download itself. Settings, app list and cache stay in `~/.config/lever` and `~/.local/share/lever`.
+
+## Status
+
+Early but usable: 24 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
+
+## License
+
+MIT.

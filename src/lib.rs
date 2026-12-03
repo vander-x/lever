@@ -1,0 +1,317 @@
+//! Núcleo do Lever: leitura de AppImage, integração e atualização, tudo em Rust puro.
+
+pub mod appimage;
+pub mod gui;
+pub mod desktop;
+pub mod install;
+pub mod settings;
+pub mod state;
+pub mod ui;
+pub mod update;
+
+use anyhow::Result;
+use std::path::Path;
+
+pub use state::AppRecord;
+
+/// Integra um AppImage no sistema (copia, extrai ícone/.desktop e registra).
+pub fn integrate(path: &Path) -> Result<AppRecord> {
+    let cfg = settings::Settings::load();
+    let mut rec = install::integrate(path, &cfg)?;
+    let mut st = state::State::load()?;
+    // re-integrar não deve perder a origem de update configurada manualmente
+    if rec.update_info.is_none() {
+        if let Some(old) = st.get(&rec.id) {
+            rec.update_info = old.update_info.clone();
+            if rec.version == "0" {
+                rec.version = old.version.clone();
+            }
+        }
+    }
+    // detecção automática da fonte (como o Gear Lever faz com o X-AppImage-UpdateInformation,
+    // mas inferindo o repositório quando a info não está embutida)
+    if rec.update_info.is_none() && cfg.auto_detect_source {
+        if let Ok(Some(src)) = update::auto_detect(&rec.id, &rec.name) {
+            rec.update_info = Some(format!(
+                "gh-releases-zsync|{}|{}|{}|{}",
+                src.owner, src.repo, src.tag, src.pattern
+            ));
+            if let Ok(latest) = update::latest_version(&rec) {
+                rec.version = latest;
+            }
+        }
+    }
+    // versão conhecida (do estado/update) vai para X-AppImage-Version
+    let v = crate::desktop::norm_version(&rec.id, &rec.version);
+    if !v.is_empty() && v != "0" {
+        let _ = install::set_version_key(std::path::Path::new(&rec.desktop_path), &v);
+    }
+    st.upsert(rec.clone());
+    st.save()?;
+    Ok(rec)
+}
+
+/// Remove a integração de um app pelo id.
+pub fn remove(id: &str) -> Result<()> {
+    let mut st = state::State::load()?;
+    let cfg = settings::Settings::load();
+    if let Some(rec) = st.get(id).cloned() {
+        install::unintegrate(&rec, cfg.delete_file_on_remove)?;
+    }
+    st.remove(id);
+    st.save()?;
+    Ok(())
+}
+
+/// Lista os apps integrados.
+pub fn list() -> Result<Vec<AppRecord>> {
+    Ok(state::State::load()?.apps)
+}
+
+/// Verifica e aplica atualização de um app.
+pub fn update(id: &str) -> Result<Option<String>> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get(id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    let new_version = update::check_and_update(&rec)?;
+    if let Some(v) = &new_version {
+        // atualiza metadados (nome, ícone, .desktop) a partir do AppImage novo
+        let cfg = settings::Settings::load();
+        if let Ok(fresh) = install::integrate(Path::new(&rec.appimage_path), &cfg) {
+            if let Some(r) = st.get_mut(id) {
+                r.name = fresh.name;
+                r.icon_path = fresh.icon_path;
+                r.icon_name = fresh.icon_name;
+            }
+        }
+        if let Some(r) = st.get_mut(id) {
+            r.version = v.clone();
+        }
+        let nv = crate::desktop::norm_version(id, v);
+        if !nv.is_empty() && nv != "0" {
+            let _ = install::set_version_key(Path::new(&rec.desktop_path), &nv);
+        }
+        st.save()?;
+    }
+    Ok(new_version)
+}
+
+/// Define a origem de atualização manualmente (owner/repo do GitHub).
+pub fn set_update(id: &str, repo: &str, pattern: Option<&str>) -> Result<()> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get_mut(id)
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("use owner/repo, ex: localsend/localsend"))?;
+    let pat = pattern.unwrap_or("");
+    rec.update_info = Some(format!("gh-releases-zsync|{owner}|{name}|latest|{pat}"));
+    // sincroniza a versão atual com a última release, para não marcar update falso
+    if let Ok(latest) = update::latest_version(rec) {
+        rec.version = latest;
+    }
+    st.save()?;
+    Ok(())
+}
+
+/// Consulta a versão mais recente de um app (sem baixar).
+pub fn check(id: &str) -> Result<(String, String)> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get(id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    let cur = rec.version.clone();
+    let latest = update::latest_version(&rec)?;
+    // versão desconhecida ("0"/vazia): adota a atual sem sugerir update falso
+    if cur.is_empty() || cur == "0" {
+        if let Some(r) = st.get_mut(id) {
+            r.version = latest.clone();
+        }
+        st.save()?;
+        return Ok((latest.clone(), latest));
+    }
+    if update::versions_equal(&cur, &latest) {
+        Ok((cur.clone(), cur))
+    } else {
+        Ok((cur, latest))
+    }
+}
+
+/// Configurações atuais.
+pub fn settings() -> settings::Settings {
+    settings::Settings::load()
+}
+
+/// Grava configurações.
+pub fn save_settings(s: settings::Settings) -> Result<()> {
+    s.save()
+}
+
+/// Importa integrações já existentes (ex.: feitas pelo Gear Lever) para o estado do Lever.
+pub fn import_existing() -> Result<usize> {
+    let mut st = state::State::load()?;
+    let mut added = 0usize;
+    let dir = install::desktop_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(0),
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "desktop") {
+            continue;
+        }
+        let raw = match std::fs::read_to_string(&p) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        // Exec pode vir como: env DESKTOPINTEGRATION=1 /caminho/app.AppImage %F
+        let exec = raw
+            .lines()
+            .find_map(|l| l.strip_prefix("Exec="))
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|t| t.trim_matches('"').to_string())
+            .find(|t| {
+                t.to_lowercase().ends_with(".appimage") && std::path::Path::new(t).exists()
+            });
+        let Some(exec) = exec else { continue };
+        let id = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if id.is_empty() || st.get(&id).is_some() {
+            continue;
+        }
+        // já registrado com outro id: não duplica nem apaga a fonte já detectada
+        if st.apps.iter().any(|a| a.appimage_path == exec) {
+            continue;
+        }
+        let de = desktop::parse(&id, &raw)?;
+        let icon_path = std::path::Path::new(&exec)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string());
+        let _ = icon_path;
+        let mut rec = AppRecord {
+            id,
+            name: de.name,
+            version: de.version,
+            appimage_path: exec,
+            desktop_path: p.to_string_lossy().to_string(),
+            icon_name: de.icon,
+            icon_path: None,
+            update_info: de.update_info,
+        };
+        if rec.icon_name.is_empty() {
+            rec.icon_name = rec.id.clone();
+        }
+        if let Ok(Some(icon)) = install::ensure_icon(&rec) {
+            rec.icon_path = Some(icon);
+        }
+        st.upsert(rec);
+        added += 1;
+    }
+    st.save()?;
+    Ok(added)
+}
+
+/// Extrai/instala ícones faltantes para todos os apps registrados.
+pub fn fix_icons() -> Result<usize> {
+    let mut st = state::State::load()?;
+    let mut fixed = 0;
+    let mut apps = st.apps.clone();
+    for rec in apps.iter_mut() {
+        if rec.icon_name.contains('/') {
+            let mut src = std::path::PathBuf::from(&rec.icon_name);
+            if !src.exists() {
+                src = std::path::PathBuf::from(format!("{}.png", rec.icon_name));
+            }
+            if let Ok(Some(p)) = install::write_icon_from_path(&src, &rec.id) {
+                let _ = install::rewrite_icon_key(std::path::Path::new(&rec.desktop_path), &rec.id);
+                rec.icon_name = rec.id.clone();
+                rec.icon_path = Some(p);
+                fixed += 1;
+                continue;
+            }
+            rec.icon_name = rec.id.clone();
+        }
+        if let Ok(Some(icon)) = install::ensure_icon(rec) {
+            rec.icon_path = Some(icon);
+            fixed += 1;
+        }
+    }
+    st.apps = apps;
+    st.save()?;
+    Ok(fixed)
+}
+
+/// Detecta fontes de atualização para apps que ainda não têm.
+pub fn autodetect(apply: bool) -> Result<Vec<(String, String)>> {
+    let mut st = state::State::load()?;
+    let mut found = Vec::new();
+    let mut apps = st.apps.clone();
+    for rec in apps.iter_mut() {
+        if rec.update_info.is_some() {
+            continue;
+        }
+        if let Ok(Some(src)) = update::auto_detect(&rec.id, &rec.name) {
+            let info = format!(
+                "gh-releases-zsync|{}|{}|{}|{}",
+                src.owner, src.repo, src.tag, src.pattern
+            );
+            found.push((rec.id.clone(), format!("{}/{}", src.owner, src.repo)));
+            rec.update_info = Some(info);
+            if let Ok(latest) = update::latest_version(rec) {
+                rec.version = latest;
+            }
+        }
+    }
+    if apply {
+        st.apps = apps;
+        st.save()?;
+    }
+    Ok(found)
+}
+
+/// Remove registros duplicados que apontam para o mesmo AppImage.
+pub fn dedupe() -> Result<usize> {
+    let mut st = state::State::load()?;
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut drop: Vec<String> = Vec::new();
+    for a in &st.apps {
+        match seen.get(&a.appimage_path) {
+            None => {
+                seen.insert(a.appimage_path.clone(), a.id.clone());
+            }
+            Some(keep) => {
+                // mantém o registro com fonte de update; senão, o que casa com o arquivo
+                let keep_has = st.get(keep).map(|k| k.update_info.is_some()).unwrap_or(false);
+                let file_stem = std::path::Path::new(&a.appimage_path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if keep_has && a.update_info.is_none() {
+                    drop.push(a.id.clone());
+                } else if a.id == file_stem && keep != &file_stem {
+                    drop.push(keep.clone());
+                } else {
+                    drop.push(a.id.clone());
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    for id in drop {
+        if let Some(rec) = st.get(&id).cloned() {
+            let _ = install::unintegrate(&rec, false);
+            st.remove(&id);
+            n += 1;
+        }
+    }
+    st.save()?;
+    Ok(n)
+}
