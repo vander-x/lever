@@ -10,9 +10,11 @@ export RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$HO
 
 cargo build --release --bins "$@"
 
-if strings target/release/lever-gui | grep -qF "$HOME"; then
-  echo "erro: o binário ainda contém $HOME" >&2
-  exit 1
-fi
+for bin in lever lever-gui; do
+  if strings "target/release/$bin" | grep -qF "$HOME"; then
+    echo "erro: $bin ainda contém $HOME" >&2
+    exit 1
+  fi
+done
 
 echo "ok: binários sem caminho pessoal"
