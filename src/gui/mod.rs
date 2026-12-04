@@ -119,6 +119,8 @@ pub enum Mode {
 
 pub struct App {
     pub items: Vec<Item>,
+    loaded: bool,
+    boot_check: bool,
     filter: String,
     busy: Option<String>,
     toast: Option<String>,
@@ -142,6 +144,8 @@ impl App {
     fn base() -> Self {
         Self {
             items: Vec::new(),
+            loaded: false,
+            boot_check: Settings::load().check_updates_on_start,
             filter: std::env::var("LEVER_START_FILTER").unwrap_or_default(),
             busy: None,
             toast: None,
@@ -215,11 +219,10 @@ pub enum Msg {
     SourceEdit(String),
     SourceRepo(String),
     SourcePattern(String),
-    SourceSave,
+    SaveOptions,
     SourceCancel,
     OptArgs(String),
     OptEnv(String),
-    SaveLaunch,
     Revert(String),
     PickFolder,
     FolderPicked(Option<PathBuf>),
@@ -376,17 +379,16 @@ fn env_watch() -> Subscription<Msg> {
 impl App {
     /// Boot: adota integrações existentes e checa updates se configurado.
     pub fn boot() -> (App, Task<Msg>) {
-        let app = App::base();
-        let check = app.settings.check_updates_on_start;
-        // importação e checagem rodam fora da thread da UI (pondo a janela na tela antes)
+        let mut app = App::base();
+        if let Some(id) = app.source_edit.clone() {
+            let _ = app.update(Msg::SourceEdit(id));
+        }
+        // importação e leitura do estado rodam fora da thread da UI (pondo a
+        // janela na tela antes); a checagem inicial encadeia depois do Reload
         let task = Task::perform(
             async move {
                 let _ = crate::import_existing();
-                if check {
-                    Msg::CheckAll
-                } else {
-                    Msg::Reload
-                }
+                Msg::Reload
             },
             |m| m,
         );
@@ -397,6 +399,7 @@ impl App {
         self.toast = Some(msg);
         self.busy = None;
         self.items = load_items();
+        self.loaded = true;
         self.confirm = None;
         toast_task()
     }
@@ -405,6 +408,10 @@ impl App {
         match msg {
             Msg::Reload => {
                 self.items = load_items();
+                self.loaded = true;
+                if std::mem::take(&mut self.boot_check) {
+                    return self.update(Msg::CheckAll);
+                }
                 Task::none()
             }
             Msg::Filter(f) => {
@@ -511,6 +518,7 @@ impl App {
             }
             Msg::UpdateSummary { updated, errors } => {
                 self.busy = None;
+                self.loaded = true;
                 self.progress_id = None;
                 self.progress_label = None;
                 self.items = load_items();
@@ -543,23 +551,23 @@ impl App {
                 )
             }
             Msg::Checked(list) => {
-                let mut n = 0;
+                let n = list.iter().filter(|(_, v)| v.is_some()).count();
                 for (id, ver) in &list {
                     if let Some(item) = self.items.iter_mut().find(|i| &i.id == id) {
                         item.new_version = ver.clone();
-                        if ver.is_some() {
-                            n += 1;
-                        }
                     }
                 }
                 // não recarrega os itens aqui: isso apagaria os new_version marcados
                 self.busy = None;
+                self.loaded = true;
                 self.toast = Some(if list.is_empty() {
                     i18n::t("no app has an update source — use \"Source\"").into()
                 } else if n == 0 {
                     i18n::t("everything is up to date").into()
+                } else if n == 1 {
+                    i18n::t("1 update available").into()
                 } else {
-                    i18n::tf("{} update(s) available", &[&n.to_string()])
+                    i18n::tf("{} updates available", &[&n.to_string()])
                 });
                 toast_task()
             }
@@ -619,26 +627,46 @@ impl App {
                 self.opt_env = v;
                 Task::none()
             }
-            Msg::SaveLaunch => {
+            Msg::SaveOptions => {
                 let Some(id) = self.source_edit.clone() else {
                     return Task::none();
                 };
+                let repo = self.source_repo.trim().to_string();
+                let pat = self.source_pattern.trim().to_string();
+                if !repo.is_empty() && !repo.contains('/') {
+                    return self.say(i18n::t("use the owner/repository format"));
+                }
                 let args = self
                     .opt_args
                     .split_whitespace()
                     .map(str::to_string)
                     .collect::<Vec<_>>();
+                // o campo é separado por espaço, não por linha
                 let env = self
                     .opt_env
-                    .lines()
-                    .filter_map(|l| l.split_once('='))
+                    .split_whitespace()
+                    .filter_map(|kv| kv.split_once('='))
                     .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
                     .filter(|(k, _)| !k.is_empty())
                     .collect::<Vec<_>>();
-                match crate::set_launch(&id, args, env) {
-                    Ok(()) => self.say(i18n::t("launch options saved")),
-                    Err(e) => self.say(i18n::tf("error: {}", &[&format!("{e:#}")])),
+                if let Err(e) = crate::set_launch(&id, args, env) {
+                    return self.say(i18n::tf("error: {}", &[&format!("{e:#}")]));
                 }
+                if repo.is_empty() {
+                    return self.say(i18n::t("options saved"));
+                }
+                self.busy = Some(id.clone());
+                self.toast = Some(i18n::t("querying repository…").into());
+                Task::perform(
+                    async move {
+                        let pat = (!pat.is_empty()).then_some(pat.as_str());
+                        match crate::set_update(&id, &repo, pat) {
+                            Ok(()) => Msg::Toast(i18n::tf("update source set: {}", &[&repo])),
+                            Err(e) => Msg::Fail(format!("{e:#}")),
+                        }
+                    },
+                    |m| m,
+                )
             }
             Msg::Revert(id) => match crate::revert(&id) {
                 Ok(()) => self.say(i18n::t("reverted to the previous version")),
@@ -711,29 +739,6 @@ impl App {
                     .arg(crate::install::desktop_dir())
                     .status();
                 self.say(i18n::t("Lever is now the handler for .AppImage files"))
-            }
-            Msg::SourceSave => {
-                let Some(id) = self.source_edit.clone() else {
-                    return Task::none();
-                };
-                let repo = self.source_repo.trim().to_string();
-                let pat = self.source_pattern.trim().to_string();
-                if !repo.contains('/') {
-                    return self.say(i18n::t("use the owner/repository format"));
-                }
-                self.source_edit = None;
-                self.busy = Some(id.clone());
-                self.toast = Some(i18n::t("querying repository…").into());
-                let pat = if pat.is_empty() { None } else { Some(pat) };
-                Task::perform(
-                    async move {
-                        match crate::set_update(&id, &repo, pat.as_deref()) {
-                            Ok(()) => Msg::Toast(i18n::tf("update source set: {}", &[&repo])),
-                            Err(e) => Msg::Fail(format!("{e:#}")),
-                        }
-                    },
-                    |m| m,
-                )
             }
             Msg::OpenFolder(dir) => {
                 let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
@@ -854,6 +859,17 @@ impl App {
             .find(|i| i.id == id)
             .map(|i| i.name.clone())
             .unwrap_or_else(|| id.clone());
+        let version = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.version.clone())
+            .unwrap_or_default();
+        let version_label = if version.is_empty() || version == "0" {
+            name.clone()
+        } else {
+            format!("{name} · {version}")
+        };
 
         let header = row![
             button(tx("←").size(ui::px(16.0)))
@@ -862,7 +878,7 @@ impl App {
                 .style(ui::ghost),
             column![
                 tx(i18n::t("App options")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
-                tx(name).size(ui::px(12.0)).color(p.text_dim),
+                tx(version_label).size(ui::px(12.0)).color(p.text_dim),
             ]
             .spacing(1),
         ]
@@ -873,6 +889,7 @@ impl App {
         let pattern_hint = i18n::t("e.g. App-*-x86_64.AppImage");
         let body = container(
             column![
+                tx(i18n::t("UPDATE")).size(ui::px(12.0)).font(SEMIBOLD).color(p.text_dim),
                 tx(i18n::t("GitHub repository (owner/repo)")).size(ui::px(13.0)).color(p.text_dim),
                 text_input(repo_hint.as_str(), &self.source_repo)
                     .font(BODY)
@@ -888,18 +905,6 @@ impl App {
                     .padding([8, 12])
                     .size(ui::px(13.0))
                     .style(ui::input),
-                Space::new().height(6),
-                row![
-                    button(tx(i18n::t("Save")).size(ui::px(13.0)))
-                        .on_press(Msg::SourceSave)
-                        .padding([9, 16])
-                        .style(ui::primary),
-                    button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
-                        .on_press(Msg::SourceCancel)
-                        .padding([9, 14])
-                        .style(ui::ghost),
-                ]
-                .spacing(8),
             ]
             .spacing(8),
         )
@@ -924,10 +929,14 @@ impl App {
             .and_then(|l| l.into_iter().find(|a| a.id == id))
             .and_then(|a| a.previous_version);
         let mut launch_row = row![
-            button(tx(i18n::t("Save launch")).size(ui::px(13.0)))
-                .on_press(Msg::SaveLaunch)
+            button(tx(i18n::t("Save")).size(ui::px(13.0)))
+                .on_press(Msg::SaveOptions)
                 .padding([9, 16])
                 .style(ui::primary),
+            button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
+                .on_press(Msg::SourceCancel)
+                .padding([9, 14])
+                .style(ui::ghost),
         ]
         .spacing(8);
         if prev.is_some() {
@@ -941,7 +950,8 @@ impl App {
 
         let launch = container(
             column![
-                tx(sig_label).size(ui::px(12.0)).color(sig_color),
+                tx(i18n::t("EXECUTION")).size(ui::px(12.0)).font(SEMIBOLD).color(p.text_dim),
+                tx(i18n::tf("Signature: {}", &[&sig_label])).size(ui::px(12.0)).color(sig_color),
                 Space::new().height(4),
                 tx(i18n::t("Launch arguments")).size(ui::px(13.0)).color(p.text_dim),
                 text_input(args_hint.as_str(), &self.opt_args)
@@ -1001,13 +1011,16 @@ impl App {
         let p = ui::pal();
         let n = self.items.len();
         let upd = self.items.iter().filter(|i| i.new_version.is_some()).count();
-        let subtitle = if upd > 0 {
-            i18n::tf(
+        let subtitle = match (n, upd) {
+            (1, 0) => i18n::t("1 AppImage integrated"),
+            (1, 1) => i18n::t("1 AppImage · 1 update available"),
+            (1, u) => i18n::tf("1 AppImage · {} updates available", &[&u.to_string()]),
+            (c, 0) => i18n::tf("{} AppImages integrated", &[&c.to_string()]),
+            (c, 1) => i18n::tf("{} AppImages · 1 update available", &[&c.to_string()]),
+            (c, u) => i18n::tf(
                 "{} AppImages · {} updates available",
-                &[&n.to_string(), &upd.to_string()],
-            )
-        } else {
-            i18n::tf("{} AppImages integrated", &[&n.to_string()])
+                &[&c.to_string(), &u.to_string()],
+            ),
         };
 
         let logo: Element<'_, Msg> = self.logo(30.0);
@@ -1031,6 +1044,10 @@ impl App {
                 .on_press(Msg::AddFile)
                 .padding([8, 14])
                 .style(ui::primary),
+            button(tx(i18n::t("Check")).size(ui::px(13.0)))
+                .on_press_maybe((!self.items.is_empty()).then_some(Msg::CheckAll))
+                .padding([8, 12])
+                .style(ui::ghost),
             button(tx(i18n::t("Update all")).size(ui::px(13.0)))
                 .on_press_maybe((!self.items.is_empty()).then_some(Msg::UpdateAll))
                 .padding([8, 12])
@@ -1058,6 +1075,7 @@ impl App {
 
         if let Some(nv) = &item.new_version {
             if !busy {
+                let nv = nv.trim_start_matches(['v', 'V']);
                 actions = actions.push(
                     button(tx(i18n::tf("Update to {}", &[nv])).size(ui::px(12.0)))
                         .on_press(Msg::Update(item.id.clone()))
@@ -1200,6 +1218,7 @@ impl App {
                 line("↑ / ↓", i18n::t("Navigate")),
                 line("Enter", i18n::t("Open selected")),
                 line("Ctrl+O", i18n::t("Add AppImage")),
+                line("Ctrl+R", i18n::t("Check for updates")),
                 line("Ctrl+U", i18n::t("Update all")),
                 line("F1 / Ctrl+?", i18n::t("This help")),
                 line("Ctrl+Q", i18n::t("Quit")),
@@ -1272,7 +1291,12 @@ impl App {
             );
         }
 
-        let content: Element<'_, Msg> = if self.items.is_empty() {
+        let content: Element<'_, Msg> = if !self.loaded {
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if self.items.is_empty() {
             let empty = column![
                 self.logo(64.0),
                 tx(i18n::t("No AppImage integrated")).size(ui::px(16.0)).font(SEMIBOLD).color(p.text),
@@ -1456,7 +1480,7 @@ impl App {
         );
 
         let integracao_extra = Self::section(
-            i18n::t("INTEGRATION"),
+            i18n::t("APPIMAGE FILES"),
             vec![
                 row![
                     column![
@@ -1467,7 +1491,7 @@ impl App {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(tx(i18n::t("Register .AppImage handler")).size(ui::px(12.0)))
+                    button(tx(i18n::t("Register")).size(ui::px(12.0)))
                         .on_press(Msg::RegisterHandler)
                         .padding([6, 10])
                         .style(ui::ghost),
@@ -1550,6 +1574,7 @@ impl App {
                             "q" | "Q" => Some(Msg::Quit),
                             "o" | "O" => Some(Msg::AddFile),
                             "u" | "U" => Some(Msg::UpdateAll),
+                            "r" | "R" => Some(Msg::CheckAll),
                             "?" => Some(Msg::ToggleHelp),
                             _ => None,
                         },
@@ -1616,7 +1641,7 @@ mod tests {
         let mut app = App::default();
         app.source_edit = Some("x".into());
         app.source_repo = "sem-barra".into();
-        let _ = app.update(Msg::SourceSave);
+        let _ = app.update(Msg::SaveOptions);
         assert!(app.toast.as_deref().unwrap_or("").contains("dono/"));
         assert!(app.source_edit.is_some());
     }

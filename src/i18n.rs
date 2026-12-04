@@ -58,6 +58,19 @@ pub fn tf(key: &str, args: &[&str]) -> String {
 fn pt(key: &str) -> Option<&'static str> {
     Some(match key {
         "{} AppImages integrated" => "{} AppImages integrados",
+        "1 AppImage integrated" => "1 AppImage integrado",
+        "{} AppImages · 1 update available" => "{} AppImages · 1 atualização disponível",
+        "1 update available" => "1 atualização disponível",
+        "1 AppImage · 1 update available" => "1 AppImage · 1 atualização disponível",
+        "1 AppImage · {} updates available" => "1 AppImage · {} atualizações disponíveis",
+        "{} updates available" => "{} atualizações disponíveis",
+        "Check" => "Verificar",
+        "Check for updates" => "Verificar atualizações",
+        "APPIMAGE FILES" => "ARQUIVOS .APPIMAGE",
+        "options saved" => "opções salvas",
+        "UPDATE" => "ATUALIZAÇÃO",
+        "EXECUTION" => "EXECUÇÃO",
+        "Signature: {}" => "Assinatura: {}",
         "{} AppImages · {} updates available" => "{} AppImages · {} atualizações disponíveis",
         "{} updates available" => "{} atualizações disponíveis",
         "Search app…" => "Buscar app…",
@@ -92,6 +105,7 @@ fn pt(key: &str) -> Option<&'static str> {
             "O Lever agora abre arquivos .AppImage"
         }
         "Register .AppImage handler" => "Abrir .AppImage com o Lever",
+        "Register" => "Registrar",
         "Change folder" => "Trocar pasta",
         "Default" => "Padrão",
         "AppImages folder reset to the default" => {
