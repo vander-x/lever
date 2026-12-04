@@ -10,9 +10,10 @@ Pure Rust with [iced](https://iced.rs) on wgpu. No GTK, no Python, no extraction
 
 An AppImage is a single file, but a desktop wants more: an entry in the launcher, an icon, somewhere to keep it, and a way to know a new release exists. Lever does all of that in one window.
 
-- **Integrate** — reads the `.desktop` and icon out of the SquashFS image, writes a sanitized entry, and keeps the file in `~/AppImages` (configurable).
+- **Integrate** — reads the `.desktop` and icon out of the SquashFS image, writes a sanitized entry, and keeps the file in `~/AppImages` (the folder is changeable in Settings, or by double-clicking an AppImage once the handler is registered).
 - **Update** — reads the AppImage's own `X-AppImage-UpdateInformation`; when the field is missing, it finds the GitHub repository by name and confirms it publishes a Linux AppImage.
-- **Verify** — every download must be an ELF, match the server's length, and match the SHA-1 published in the release's `.zsync` before it replaces the previous binary.
+- **Verify** — every download must be an ELF, match the server's length, and match the SHA-1 published in the release's `.zsync` before it replaces the previous binary; an embedded `.sha256_sig` is reported as verified or mismatched.
+- **Adjust** — per-app launch arguments and environment variables, a one-click revert to the previous version, and an update source that accepts the AppImage's own `zsync|…` metadata, not only GitHub releases.
 - **Follow the desktop** — palette, corner radius and text size come from Omarchy and update live; the interface follows the system language (English source, `pt-BR` included).
 - **Get out of the way** — one window, one settings page, a `F1` shortcut sheet, and a `lever` CLI for scripts.
 
@@ -43,11 +44,13 @@ lever integrate ~/Downloads/App.AppImage   # launcher entry + move to ~/AppImage
 lever list                                 # name, version, update status
 lever check-all                            # ask upstream for the latest versions
 lever update <id>                          # download, verify, replace
+lever revert <id>                          # go back to the previous version
+lever list --json                          # machine-readable state
 lever autodetect --apply                   # find GitHub sources for imported apps
 lever remove <id>                          # undo the integration
 ```
 
-![Choosing the update source](assets/screenshot-source.png)
+![Per-app options: update source, signature, launch arguments](assets/screenshot-options.png)
 
 ![Settings](assets/screenshot-settings.png)
 
@@ -62,7 +65,7 @@ lever remove <id>                          # undo the integration
 
 ## Status
 
-Early but usable: 25 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
+Early but usable: 26 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
 
 ## License
 

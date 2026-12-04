@@ -4,7 +4,8 @@ use crate::i18n;
 use crate::settings::Settings;
 use crate::ui;
 use iced::widget::{
-    button, checkbox, column, container, image, row, rule, scrollable, svg, text_input, Space,
+    button, checkbox, column, container, image, mouse_area, row, rule, scrollable, svg,
+    text_input, Space,
 };
 use iced::{Alignment, Element, Font, Length, Subscription, Task};
 use std::path::PathBuf;
@@ -101,6 +102,9 @@ pub struct App {
     source_edit: Option<String>,
     source_repo: String,
     source_pattern: String,
+    opt_args: String,
+    opt_env: String,
+    pending: Option<PathBuf>,
     help: bool,
     selected: Option<usize>,
     pub settings: Settings,
@@ -122,6 +126,9 @@ impl Default for App {
             source_edit: std::env::var("LEVER_START_SOURCE").ok(),
             source_repo: String::new(),
             source_pattern: String::new(),
+            opt_args: String::new(),
+            opt_env: String::new(),
+            pending: std::env::var_os("LEVER_OPEN").map(PathBuf::from),
             help: false,
             selected: None,
             settings: Settings::load(),
@@ -160,6 +167,16 @@ pub enum Msg {
     SourcePattern(String),
     SourceSave,
     SourceCancel,
+    OptArgs(String),
+    OptEnv(String),
+    SaveLaunch,
+    Revert(String),
+    PickFolder,
+    FolderPicked(Option<PathBuf>),
+    FolderDefault,
+    ConfirmOpen,
+    CancelOpen,
+    RegisterHandler,
     ShowSettings,
     ShowList,
     Toggle(Toggle, bool),
@@ -434,10 +451,26 @@ impl App {
                 toast_task()
             }
             Msg::SourceEdit(id) => {
-                let current = crate::list()
+                let rec = crate::list()
                     .ok()
-                    .and_then(|l| l.into_iter().find(|a| a.id == id))
-                    .and_then(|a| a.update_info)
+                    .and_then(|l| l.into_iter().find(|a| a.id == id));
+                let current = rec
+                    .as_ref()
+                    .and_then(|a| a.update_info.clone())
+                    .unwrap_or_default();
+                self.opt_args = rec
+                    .as_ref()
+                    .map(|a| a.args.join(" "))
+                    .unwrap_or_default();
+                self.opt_env = rec
+                    .as_ref()
+                    .map(|a| {
+                        a.env
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
                     .unwrap_or_default();
                 let (repo, pattern) = if let Some(rest) = current.strip_prefix("gh-releases-zsync|") {
                     let p: Vec<&str> = rest.split('|').collect();
@@ -464,6 +497,103 @@ impl App {
             Msg::SourceCancel => {
                 self.source_edit = None;
                 Task::none()
+            }
+            Msg::OptArgs(v) => {
+                self.opt_args = v;
+                Task::none()
+            }
+            Msg::OptEnv(v) => {
+                self.opt_env = v;
+                Task::none()
+            }
+            Msg::SaveLaunch => {
+                let Some(id) = self.source_edit.clone() else {
+                    return Task::none();
+                };
+                let args = self
+                    .opt_args
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let env = self
+                    .opt_env
+                    .lines()
+                    .filter_map(|l| l.split_once('='))
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                    .filter(|(k, _)| !k.is_empty())
+                    .collect::<Vec<_>>();
+                match crate::set_launch(&id, args, env) {
+                    Ok(()) => self.say(i18n::t("launch options saved")),
+                    Err(e) => self.say(i18n::tf("error: {}", &[&format!("{e:#}")])),
+                }
+            }
+            Msg::Revert(id) => match crate::revert(&id) {
+                Ok(()) => self.say(i18n::t("reverted to the previous version")),
+                Err(e) => self.say(i18n::tf("error: {}", &[&format!("{e:#}")])),
+            },
+            Msg::PickFolder => Task::perform(
+                async {
+                    let dir = rfd::FileDialog::new()
+                        .set_directory(crate::settings::Settings::load().folder())
+                        .pick_folder();
+                    Msg::FolderPicked(dir)
+                },
+                |m| m,
+            ),
+            Msg::FolderPicked(Some(path)) => {
+                if let Err(e) = std::fs::create_dir_all(&path) {
+                    return self.say(i18n::tf("error: {}", &[&format!("{e:#}")]));
+                }
+                let probe = path.join(".lever-probe");
+                if let Err(e) = std::fs::write(&probe, b"ok") {
+                    return self.say(i18n::tf("error: {}", &[&format!("{e:#}")]));
+                }
+                let _ = std::fs::remove_file(&probe);
+                self.settings.appimages_folder = path.display().to_string();
+                let _ = crate::save_settings(self.settings.clone());
+                self.say(i18n::tf(
+                    "AppImages folder set to {}",
+                    &[&path.display().to_string()],
+                ))
+            }
+            Msg::FolderPicked(None) => Task::none(),
+            Msg::FolderDefault => {
+                self.settings.appimages_folder = "~/AppImages".into();
+                let _ = crate::save_settings(self.settings.clone());
+                self.say(i18n::t("AppImages folder reset to the default"))
+            }
+            Msg::ConfirmOpen => {
+                let Some(path) = self.pending.take() else {
+                    return Task::none();
+                };
+                self.toast = Some(i18n::tf("integrating {}…", &[&path.display().to_string()]));
+                Task::perform(
+                    async move {
+                        match crate::integrate(&path) {
+                            Ok(rec) => Msg::Toast(i18n::tf("{} integrated", &[&rec.name])),
+                            Err(e) => Msg::Fail(format!("{e:#}")),
+                        }
+                    },
+                    |m| m,
+                )
+            }
+            Msg::CancelOpen => {
+                self.pending = None;
+                Task::none()
+            }
+            Msg::RegisterHandler => {
+                let _ = std::process::Command::new("xdg-mime")
+                    .args([
+                        "default",
+                        "lever-handler.desktop",
+                        "application/vnd.appimage",
+                        "application/x-appimage",
+                    ])
+                    .status();
+                let _ = std::process::Command::new("update-desktop-database")
+                    .arg(crate::install::desktop_dir())
+                    .status();
+                self.say(i18n::t("Lever is now the handler for .AppImage files"))
             }
             Msg::SourceSave => {
                 let Some(id) = self.source_edit.clone() else {
@@ -522,7 +652,20 @@ impl App {
                 self.toast = None;
                 Task::none()
             }
-            Msg::Tick => Task::none(),
+            Msg::Tick => {
+                if let Some(id) = self.busy.as_deref().filter(|b| *b != "*") {
+                    if let Some((read, total)) = crate::update::progress(id) {
+                        self.toast = Some(match total {
+                            Some(t) if t > 0 => i18n::tf(
+                                "updating {}… {}%",
+                                &[id, &(read * 100 / t).to_string()],
+                            ),
+                            _ => i18n::tf("updating {}…", &[id]),
+                        });
+                    }
+                }
+                Task::none()
+            }
             Msg::ToggleHelp => {
                 self.help = !self.help;
                 Task::none()
@@ -556,6 +699,9 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
+        if self.pending.is_some() {
+            return self.view_pending();
+        }
         if self.help {
             return self.view_help();
         }
@@ -584,7 +730,7 @@ impl App {
                 .padding([6, 12])
                 .style(ui::ghost),
             column![
-                tx(i18n::t("Update source")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
+                tx(i18n::t("App options")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
                 tx(name).size(ui::px(12.0)).color(p.text_dim),
             ]
             .spacing(1),
@@ -629,6 +775,68 @@ impl App {
         .padding(16)
         .style(ui::card);
 
+        let args_hint = i18n::t("e.g. --no-sandbox --enable-features=WaylandWindowDecorations");
+        let env_hint = i18n::t("e.g. MANGOHUD=1");
+        let sig = crate::list()
+            .ok()
+            .and_then(|l| l.into_iter().find(|a| a.id == id))
+            .and_then(|a| a.signature);
+        let sig_label = match sig.as_deref() {
+            Some("sha256-ok") | Some("pgp-ok") => i18n::t("Signature verified"),
+            Some("mismatch") => i18n::t("Signature mismatch"),
+            Some("unverified") => i18n::t("Signature not verifiable"),
+            _ => i18n::t("No embedded signature"),
+        };
+        let sig_color = if sig.as_deref() == Some("mismatch") { p.danger } else { p.text_dim };
+        let prev = crate::list()
+            .ok()
+            .and_then(|l| l.into_iter().find(|a| a.id == id))
+            .and_then(|a| a.previous_version);
+        let mut launch_row = row![
+            button(tx(i18n::t("Save launch")).size(ui::px(13.0)))
+                .on_press(Msg::SaveLaunch)
+                .padding([9, 16])
+                .style(ui::primary),
+        ]
+        .spacing(8);
+        if prev.is_some() {
+            launch_row = launch_row.push(
+                button(tx(i18n::t("Revert")).size(ui::px(13.0)))
+                    .on_press(Msg::Revert(id.clone()))
+                    .padding([9, 14])
+                    .style(ui::danger),
+            );
+        }
+
+        let launch = container(
+            column![
+                tx(sig_label).size(ui::px(12.0)).color(sig_color),
+                Space::new().height(4),
+                tx(i18n::t("Launch arguments")).size(ui::px(13.0)).color(p.text_dim),
+                text_input(args_hint.as_str(), &self.opt_args)
+                    .font(BODY)
+                    .on_input(Msg::OptArgs)
+                    .padding([8, 12])
+                    .size(ui::px(13.0))
+                    .style(ui::input),
+                Space::new().height(4),
+                tx(i18n::t("Environment (KEY=VALUE, space-separated)"))
+                    .size(ui::px(13.0))
+                    .color(p.text_dim),
+                text_input(env_hint.as_str(), &self.opt_env)
+                    .font(BODY)
+                    .on_input(Msg::OptEnv)
+                    .padding([8, 12])
+                    .size(ui::px(13.0))
+                    .style(ui::input),
+                Space::new().height(6),
+                launch_row,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .style(ui::card);
+
         container(
             column![
                 header,
@@ -636,7 +844,16 @@ impl App {
                     color: ui::pal().border,
                     ..iced::widget::rule::default(t)
                 }),
-                container(body).padding([16, 20]),
+                scrollable(
+                    column![
+                        container(body).padding([0, 0]),
+                        container(launch).padding([0, 0]),
+                    ]
+                    .spacing(14)
+                    .padding([16, 20])
+                )
+                .height(Length::Fill)
+                .style(ui::scroll),
             ]
             .spacing(14)
             .padding([16, 20])
@@ -733,7 +950,7 @@ impl App {
                     .style(ui::ghost),
             )
             .push(
-                button(tx(i18n::t("Source")).size(ui::px(12.0)))
+                button(tx(i18n::t("Options")).size(ui::px(12.0)))
                     .on_press(Msg::SourceEdit(item.id.clone()))
                     .padding([6, 10])
                     .style(ui::ghost),
@@ -786,6 +1003,51 @@ impl App {
             .iter()
             .filter(|i| filter.is_empty() || i.name.to_lowercase().contains(&filter))
             .collect()
+    }
+
+    fn view_pending(&self) -> Element<'_, Msg> {
+        let p = ui::pal();
+        let path = self
+            .pending
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or(path.clone());
+        let card = container(
+            column![
+                tx(i18n::t("Integrate this AppImage?"))
+                    .size(ui::px(18.0))
+                    .font(SEMIBOLD)
+                    .color(p.text),
+                tx(name).size(ui::px(13.0)).color(p.text_dim),
+                Space::new().height(6),
+                row![
+                    button(tx(i18n::t("Integrate")).size(ui::px(13.0)))
+                        .on_press(Msg::ConfirmOpen)
+                        .padding([9, 16])
+                        .style(ui::primary),
+                    button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
+                        .on_press(Msg::CancelOpen)
+                        .padding([9, 14])
+                        .style(ui::ghost),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6),
+        )
+        .padding(20)
+        .style(ui::card);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(ui::root)
+            .into()
     }
 
     fn view_help(&self) -> Element<'_, Msg> {
@@ -1025,9 +1287,18 @@ impl App {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    container(folder).padding([3, 9]).style(ui::pill),
+                    mouse_area(container(folder).padding([3, 9]).style(ui::pill))
+                        .on_press(Msg::PickFolder),
+                    button(tx(i18n::t("Change folder")).size(ui::px(12.0)))
+                        .on_press(Msg::PickFolder)
+                        .padding([6, 10])
+                        .style(ui::ghost),
+                    button(tx(i18n::t("Default")).size(ui::px(12.0)))
+                        .on_press(Msg::FolderDefault)
+                        .padding([6, 10])
+                        .style(ui::ghost),
                 ]
-                .spacing(16)
+                .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
                 rule::horizontal(1).into(),
@@ -1049,6 +1320,29 @@ impl App {
                     self.settings.delete_file_on_remove,
                     Toggle::DeleteOnRemove,
                 ),
+            ],
+        );
+
+        let integracao_extra = Self::section(
+            i18n::t("INTEGRATION"),
+            vec![
+                row![
+                    column![
+                        tx(i18n::t("Open .AppImage with Lever")).size(ui::px(14.0)).color(p.text),
+                        tx(i18n::t("Double-clicking an AppImage opens Lever to integrate it"))
+                            .size(ui::px(12.0))
+                            .color(p.text_dim),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(tx(i18n::t("Register .AppImage handler")).size(ui::px(12.0)))
+                        .on_press(Msg::RegisterHandler)
+                        .padding([6, 10])
+                        .style(ui::ghost),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
             ],
         );
 
@@ -1081,7 +1375,7 @@ impl App {
                 header,
                 rule::horizontal(1),
                 scrollable(
-                    column![integracao, atualizacoes]
+                    column![integracao, integracao_extra, atualizacoes]
                         .spacing(14)
                         .padding([6, 0])
                 )

@@ -148,6 +148,10 @@ pub fn integrate(path: &Path, cfg: &Settings) -> Result<AppRecord> {
         icon_name,
         icon_path: icon_written.map(|p| p.to_string_lossy().to_string()),
         update_info: entry.update_info,
+        args: Vec::new(),
+        env: Vec::new(),
+        signature: crate::signature::inspect(&dest),
+        previous_version: None,
     })
 }
 
@@ -228,6 +232,22 @@ pub fn set_version_key(desktop: &Path, version: &str) -> Result<()> {
         .map(|p| p + "[Desktop Entry]\n".len())
         .unwrap_or(0);
     out.insert_str(at, &line);
+    fs::write(desktop, out)?;
+    Ok(())
+}
+
+/// Reescreve a linha Exec= de um .desktop existente.
+pub fn rewrite_exec(desktop: &Path, exec: &str) -> Result<()> {
+    let raw = fs::read_to_string(desktop)?;
+    let mut out = String::new();
+    for line in raw.lines() {
+        if line.starts_with("Exec=") {
+            out.push_str(&format!("Exec={exec}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     fs::write(desktop, out)?;
     Ok(())
 }

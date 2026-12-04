@@ -121,6 +121,38 @@ pub fn quote_exec(path: &str) -> String {
 /// Reescreve o .desktop para apontar para o AppImage integrado.
 /// `Name=` fica sem versão e `X-AppImage-Version=` recebe a versão.
 pub fn render(entry: &DesktopEntry, exec_path: &str, icon_name: &str) -> String {
+    render_with(entry, exec_path, icon_name, &[], &[])
+}
+
+/// Monta a linha `Exec=` com env, caminho, argumentos e `%U`.
+pub fn exec_line(exec_path: &str, args: &[String], env: &[(String, String)]) -> String {
+    let mut exec = String::new();
+    if !env.is_empty() {
+        exec.push_str("env");
+        for (k, v) in env {
+            exec.push(' ');
+            exec.push_str(&quote_exec(&format!("{k}={v}")));
+        }
+        exec.push(' ');
+    }
+    exec.push_str(&quote_exec(exec_path));
+    for a in args {
+        exec.push(' ');
+        exec.push_str(&quote_exec(a));
+    }
+    exec.push_str(" %U");
+    exec
+}
+
+/// Como `render`, com argumentos e variáveis de ambiente extras.
+pub fn render_with(
+    entry: &DesktopEntry,
+    exec_path: &str,
+    icon_name: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> String {
+    let exec = exec_line(exec_path, args, env);
     let display = clean_name(&entry.name, &entry.version);
     let version = norm_version(&entry.id, entry.version.trim());
     let mut out = String::new();
@@ -139,7 +171,7 @@ pub fn render(entry: &DesktopEntry, exec_path: &str, icon_name: &str) -> String 
         if group == "[Desktop Entry]" && line.starts_with("Name=") {
             out.push_str(&format!("Name={display}\n"));
         } else if line.starts_with("Exec=") {
-            out.push_str(&format!("Exec={} %U\n", quote_exec(exec_path)));
+            out.push_str(&format!("Exec={exec}\n"));
             seen_exec = true;
         } else if line.starts_with("TryExec=") {
             out.push_str(&format!("TryExec={exec_path}\n"));
@@ -155,7 +187,7 @@ pub fn render(entry: &DesktopEntry, exec_path: &str, icon_name: &str) -> String 
 
     let mut extra = String::new();
     if !seen_exec {
-        extra.push_str(&format!("Exec={} %U\n", quote_exec(exec_path)));
+        extra.push_str(&format!("Exec={exec}\n"));
     }
     if !seen_icon {
         extra.push_str(&format!("Icon={icon_name}\n"));

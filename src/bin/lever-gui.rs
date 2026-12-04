@@ -5,6 +5,15 @@ fn theme(_state: &App) -> iced::Theme {
 }
 
 fn main() -> iced::Result {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--open" {
+            if let Some(path) = args.next() {
+                unsafe { std::env::set_var("LEVER_OPEN", path) };
+            }
+        }
+    }
+
     // No Wayland o wgpu tenta GLES e trava antes de mapear a janela; com Vulkan
     // (RADV/ANV) abre normal. Só força quando existe ICD Vulkan instalado.
     if std::env::var_os("WGPU_BACKEND").is_none()

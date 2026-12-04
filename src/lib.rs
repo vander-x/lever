@@ -6,12 +6,13 @@ pub mod i18n;
 pub mod desktop;
 pub mod install;
 pub mod settings;
+pub mod signature;
 pub mod state;
 pub mod ui;
 pub mod update;
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use state::AppRecord;
 
@@ -20,14 +21,26 @@ pub fn integrate(path: &Path) -> Result<AppRecord> {
     let cfg = settings::Settings::load();
     let mut rec = install::integrate(path, &cfg)?;
     let mut st = state::State::load()?;
-    // re-integrar não deve perder a origem de update configurada manualmente
-    if rec.update_info.is_none() {
-        if let Some(old) = st.get(&rec.id) {
+    // re-integrar não deve perder configuração do app
+    let old = st
+        .get(&rec.id)
+        .or_else(|| st.apps.iter().find(|a| a.appimage_path == rec.appimage_path))
+        .cloned();
+    if let Some(old) = old {
+        if rec.update_info.is_none() {
             rec.update_info = old.update_info.clone();
-            if rec.version == "0" {
-                rec.version = old.version.clone();
-            }
         }
+        if rec.version == "0" {
+            rec.version = old.version.clone();
+        }
+        rec.args = old.args.clone();
+        rec.env = old.env.clone();
+        rec.previous_version = old.previous_version.clone();
+        rec.signature = old.signature.clone();
+    }
+    if !rec.args.is_empty() || !rec.env.is_empty() {
+        let exec = crate::desktop::exec_line(&rec.appimage_path, &rec.args, &rec.env);
+        let _ = install::rewrite_exec(Path::new(&rec.desktop_path), &exec);
     }
     // detecção automática da fonte (como o Gear Lever faz com o X-AppImage-UpdateInformation,
     // mas inferindo o repositório quando a info não está embutida)
@@ -76,6 +89,7 @@ pub fn update(id: &str) -> Result<Option<String>> {
         .get(id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    let old_version = rec.version.clone();
     let new_version = update::check_and_update(&rec)?;
     if let Some(v) = &new_version {
         // atualiza metadados (nome, ícone, .desktop) a partir do AppImage novo
@@ -85,10 +99,12 @@ pub fn update(id: &str) -> Result<Option<String>> {
                 r.name = fresh.name;
                 r.icon_path = fresh.icon_path;
                 r.icon_name = fresh.icon_name;
+                r.desktop_path = fresh.desktop_path;
             }
         }
         if let Some(r) = st.get_mut(id) {
             r.version = v.clone();
+            r.previous_version = Some(old_version);
         }
         let nv = crate::desktop::norm_version(id, v);
         if !nv.is_empty() && nv != "0" {
@@ -206,6 +222,10 @@ pub fn import_existing() -> Result<usize> {
             icon_name: de.icon,
             icon_path: None,
             update_info: de.update_info,
+            args: Vec::new(),
+            env: Vec::new(),
+            signature: None,
+            previous_version: None,
         };
         if rec.icon_name.is_empty() {
             rec.icon_name = rec.id.clone();
@@ -315,4 +335,53 @@ pub fn dedupe() -> Result<usize> {
     }
     st.save()?;
     Ok(n)
+}
+
+/// Define argumentos e variáveis de ambiente usados ao abrir o app.
+pub fn set_launch(id: &str, args: Vec<String>, env: Vec<(String, String)>) -> Result<()> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get_mut(id)
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    rec.args = args;
+    rec.env = env;
+    let exec = desktop::exec_line(&rec.appimage_path, &rec.args, &rec.env);
+    install::rewrite_exec(Path::new(&rec.desktop_path), &exec)?;
+    st.save()?;
+    Ok(())
+}
+
+/// Volta para o binário guardado em `<app>.old` depois de uma atualização.
+pub fn revert(id: &str) -> Result<()> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get(id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    let current = PathBuf::from(&rec.appimage_path);
+    let old = PathBuf::from(format!("{}.old", rec.appimage_path));
+    if !old.exists() {
+        anyhow::bail!("sem versão anterior guardada");
+    }
+    let tmp = PathBuf::from(format!("{}.swap", rec.appimage_path));
+    std::fs::rename(&current, &tmp)?;
+    std::fs::rename(&old, &current)?;
+    std::fs::rename(&tmp, &old)?;
+    let cfg = settings::Settings::load();
+    if let Ok(fresh) = install::integrate(&current, &cfg) {
+        if let Some(r) = st.get_mut(id) {
+            r.name = fresh.name;
+            r.icon_path = fresh.icon_path;
+            r.icon_name = fresh.icon_name;
+            r.desktop_path = fresh.desktop_path;
+            r.version = rec.previous_version.clone().unwrap_or_else(|| "0".into());
+            r.previous_version = None;
+            let nv = desktop::norm_version(id, &r.version);
+            if !nv.is_empty() && nv != "0" {
+                let _ = install::set_version_key(Path::new(&r.desktop_path), &nv);
+            }
+        }
+    }
+    st.save()?;
+    Ok(())
 }

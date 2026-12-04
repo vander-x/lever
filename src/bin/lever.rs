@@ -13,6 +13,10 @@ struct Cli {
 enum Cmd {
     /// Integra um AppImage no menu de aplicativos
     Integrate { path: PathBuf },
+    /// Abre (integra) o AppImage indicado, como o handler do desktop
+    Open { path: PathBuf },
+    /// Volta para a versão anterior guardada
+    Revert { id: String },
     /// Lista os AppImages integrados
     List {
         /// Saída em JSON
@@ -61,6 +65,14 @@ fn main() -> Result<()> {
         Cmd::Integrate { path } => {
             let rec = lever_core::integrate(&path)?;
             println!("integrado: {} ({}) -> {}", rec.name, rec.id, rec.desktop_path);
+        }
+        Cmd::Open { path } => {
+            let rec = lever_core::integrate(&path)?;
+            println!("integrado: {} ({})", rec.name, rec.id);
+        }
+        Cmd::Revert { id } => {
+            lever_core::revert(&id)?;
+            println!("revertido: {id}");
         }
         Cmd::List { json } => {
             let apps = lever_core::list()?;
@@ -205,6 +217,10 @@ fn main() -> Result<()> {
                 println!("desktop: {} | nome: {} | versão: {} | icon: {}", de.path.display(), entry.name, entry.version, entry.icon);
                 println!("update: {:?}", entry.update_info);
             }
+            println!(
+                "assinatura: {}",
+                lever_core::signature::inspect(&path).unwrap_or_else(|| "nenhuma".into())
+            );
         }
     }
     Ok(())

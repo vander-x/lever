@@ -67,6 +67,40 @@ fn pt(key: &str) -> Option<&'static str> {
         "Open" => "Abrir",
         "Folder" => "Pasta",
         "Source" => "Fonte",
+        "Options" => "Opções",
+        "App options" => "Opções do app",
+        "Launch arguments" => "Argumentos de execução",
+        "Signature verified" => "Assinatura verificada",
+        "Signature mismatch" => "Assinatura não confere",
+        "Signature not verifiable" => "Assinatura não verificável (chave ausente)",
+        "No embedded signature" => "Sem assinatura embutida",
+        "e.g. --no-sandbox --enable-features=WaylandWindowDecorations" => {
+            "ex.: --no-sandbox --enable-features=WaylandWindowDecorations"
+        }
+        "Environment (KEY=VALUE, space-separated)" => {
+            "Ambiente (CHAVE=VALOR, separado por espaço)"
+        }
+        "e.g. MANGOHUD=1" => "ex.: MANGOHUD=1",
+        "Save launch" => "Salvar execução",
+        "Revert" => "Reverter",
+        "launch options saved" => "opções de execução salvas",
+        "reverted to the previous version" => "revertido para a versão anterior",
+        "AppImages folder set to {}" => "pasta de AppImages alterada para {}",
+        "Integrate this AppImage?" => "Integrar este AppImage?",
+        "Integrate" => "Integrar",
+        "Lever is now the handler for .AppImage files" => {
+            "O Lever agora abre arquivos .AppImage"
+        }
+        "Register .AppImage handler" => "Abrir .AppImage com o Lever",
+        "Change folder" => "Trocar pasta",
+        "Default" => "Padrão",
+        "AppImages folder reset to the default" => {
+            "pasta de AppImages restaurada para o padrão"
+        }
+        "Open .AppImage with Lever" => "Abrir .AppImage com o Lever",
+        "Double-clicking an AppImage opens Lever to integrate it" => {
+            "Dois cliques em um AppImage abrem o Lever para integrar"
+        }
         "Remove" => "Remover",
         "Confirm" => "Confirmar",
         "Cancel" => "Cancelar",
@@ -117,6 +151,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "{} integrated" => "{} integrado",
         "{} removed" => "{} removido",
         "updating {}…" => "atualizando {}…",
+        "updating {}… {}%" => "atualizando {}… {}%",
         "{} updated to {}" => "{} atualizado para {}",
         "{} is already up to date" => "{} já está atualizado",
         "checking and updating…" => "verificando e atualizando…",

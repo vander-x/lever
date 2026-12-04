@@ -3,8 +3,10 @@
 use crate::state::AppRecord;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 pub struct GhSource {
@@ -125,8 +127,125 @@ pub fn latest_version(rec: &AppRecord) -> Result<String> {
         .update_info
         .as_deref()
         .context("app sem informação de atualização")?;
-    let src = parse_update_info(info).context("formato de update não suportado")?;
-    latest_tag(&src.owner, &src.repo)
+    match parse_source(info).context("formato de update não suportado")? {
+        UpdateSource::Gh(src) => latest_tag(&src.owner, &src.repo),
+        UpdateSource::Zsync(url) => {
+            let meta = fetch_zsync(&url)?;
+            if let Ok(local) = fs::read(&rec.appimage_path) {
+                if sha1_hex(&local).eq_ignore_ascii_case(&meta.sha1) {
+                    return Ok(rec.version.clone());
+                }
+            }
+            Ok(meta
+                .filename
+                .trim_end_matches(".AppImage")
+                .trim_end_matches(".appimage")
+                .to_string())
+        }
+    }
+}
+
+/// Retorna Some(nova versão) se atualizou, None se já está atualizado.
+enum UpdateSource {
+    Gh(GhSource),
+    Zsync(String),
+}
+
+fn parse_source(info: &str) -> Option<UpdateSource> {
+    if let Some(gh) = parse_update_info(info) {
+        return Some(UpdateSource::Gh(gh));
+    }
+    info.strip_prefix("zsync|")
+        .map(|url| UpdateSource::Zsync(url.trim().to_string()))
+}
+
+struct ZsyncMeta {
+    file_url: String,
+    sha1: String,
+    filename: String,
+}
+
+fn zsync_header(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.trim().trim_matches('"').to_string())
+}
+
+fn fetch_zsync(url: &str) -> Result<ZsyncMeta> {
+    let mut res = ureq::get(url)
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .with_context(|| format!("baixar {url}"))?;
+    let control = res.body_mut().read_to_vec()?;
+    let text = String::from_utf8_lossy(&control);
+    let sha1 = zsync_header(&text, "SHA-1:").context(".zsync sem SHA-1")?;
+    let filename = zsync_header(&text, "Filename:").unwrap_or_default();
+    let file_url = zsync_header(&text, "URL:")
+        .unwrap_or_else(|| url.trim_end_matches(".zsync").to_string());
+    Ok(ZsyncMeta {
+        file_url,
+        sha1,
+        filename,
+    })
+}
+
+static PROGRESS: OnceLock<Mutex<HashMap<String, (u64, Option<u64>)>>> = OnceLock::new();
+
+fn progress_map() -> &'static Mutex<HashMap<String, (u64, Option<u64>)>> {
+    PROGRESS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Progresso do download de um app: (bytes lidos, total quando conhecido).
+pub fn progress(id: &str) -> Option<(u64, Option<u64>)> {
+    progress_map().lock().ok()?.get(id).copied()
+}
+
+fn set_progress(id: &str, read: u64, total: Option<u64>) {
+    if let Ok(mut m) = progress_map().lock() {
+        m.insert(id.to_string(), (read, total));
+    }
+}
+
+fn clear_progress(id: &str) {
+    if let Ok(mut m) = progress_map().lock() {
+        m.remove(id);
+    }
+}
+
+fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
+    use std::io::{Read, Write};
+
+    let res = ureq::get(url)
+        .header("User-Agent", "lever/0.1")
+        .call()
+        .with_context(|| format!("baixar {url}"))?;
+    let body = res.into_body();
+    let total = body.content_length();
+    let mut reader = body.into_reader();
+    let mut file = fs::File::create(dest)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut read = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        read += n as u64;
+        set_progress(id, read, total);
+    }
+    file.flush()?;
+    Ok(read)
+}
+
+fn install_new(rec: &AppRecord, tmp: &str) -> Result<()> {
+    let old = format!("{}.old", rec.appimage_path);
+    if std::path::Path::new(&rec.appimage_path).exists() {
+        let _ = fs::rename(&rec.appimage_path, &old);
+    }
+    fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))?;
+    fs::rename(tmp, &rec.appimage_path)?;
+    Ok(())
 }
 
 /// Retorna Some(nova versão) se atualizou, None se já está atualizado.
@@ -135,9 +254,17 @@ pub fn check_and_update(rec: &AppRecord) -> Result<Option<String>> {
         .update_info
         .as_deref()
         .context("app sem X-AppImage-UpdateInformation")?;
-    let src = parse_update_info(info)
-        .context("formato de update não suportado (só gh-releases-zsync por enquanto)")?;
+    let source = parse_source(info).context("formato de update não suportado")?;
 
+    let result = match source {
+        UpdateSource::Gh(src) => update_gh(rec, &src),
+        UpdateSource::Zsync(url) => update_zsync(rec, &url),
+    };
+    clear_progress(&rec.id);
+    result
+}
+
+fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
     let tag = latest_tag(&src.owner, &src.repo)?;
     if versions_equal(&tag, &rec.version) {
         return Ok(None);
@@ -163,37 +290,54 @@ pub fn check_and_update(rec: &AppRecord) -> Result<Option<String>> {
         "https://github.com/{}/{}/releases/download/{}/{}",
         src.owner, src.repo, tag, asset
     );
-    let res = ureq::get(&url)
-        .header("User-Agent", "lever/0.1")
-        .call()
-        .with_context(|| format!("baixar {url}"))?;
-    let expected_len = res
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    let bytes = res
-        .into_body()
-        .with_config()
-        .limit(2_000_000_000)
-        .read_to_vec()?;
-
-    verify_download(
-        &bytes,
-        expected_len,
-        &src.owner,
-        &src.repo,
-        &tag,
-        asset,
-        &assets,
-    )?;
-
     let tmp = format!("{}.new", rec.appimage_path);
-    fs::write(&tmp, &bytes)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    fs::rename(&tmp, &rec.appimage_path)?;
+    download_to(&url, &rec.id, std::path::Path::new(&tmp))?;
+    let bytes = fs::read(&tmp)?;
+    let expected_len = Some(bytes.len() as u64);
 
+    if let Err(e) = verify_download(&bytes, expected_len, &src.owner, &src.repo, &tag, asset, &assets)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
+        let _ = fs::remove_file(&tmp);
+        bail!("assinatura do AppImage não confere");
+    }
+    install_new(rec, &tmp)?;
     Ok(Some(tag))
+}
+
+fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
+    let meta = fetch_zsync(url)?;
+    if let Ok(local) = fs::read(&rec.appimage_path) {
+        if sha1_hex(&local).eq_ignore_ascii_case(&meta.sha1) {
+            return Ok(None);
+        }
+    }
+    let tmp = format!("{}.new", rec.appimage_path);
+    download_to(&meta.file_url, &rec.id, std::path::Path::new(&tmp))?;
+    let bytes = fs::read(&tmp)?;
+    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+        let _ = fs::remove_file(&tmp);
+        bail!("download não é um AppImage (assinatura ELF ausente)");
+    }
+    let got = sha1_hex(&bytes);
+    if !got.eq_ignore_ascii_case(&meta.sha1) {
+        let _ = fs::remove_file(&tmp);
+        bail!("SHA-1 não confere (esperado {}, obtido {got})", meta.sha1);
+    }
+    if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
+        let _ = fs::remove_file(&tmp);
+        bail!("assinatura do AppImage não confere");
+    }
+    install_new(rec, &tmp)?;
+    let version = meta
+        .filename
+        .trim_end_matches(".AppImage")
+        .trim_end_matches(".appimage")
+        .to_string();
+    Ok(Some(if version.is_empty() { "latest".into() } else { version }))
 }
 
 /// SHA-1 em hex (zsync usa SHA-1 no cabeçalho).

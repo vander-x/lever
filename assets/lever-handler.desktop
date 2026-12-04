@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lever
+Comment=Integrate an AppImage and keep it updated
+Exec=lever-gui --open %f
+TryExec=lever-gui
+Icon=lever
+Terminal=false
+NoDisplay=true
+MimeType=application/vnd.appimage;application/x-appimage;
+Categories=Utility;System;

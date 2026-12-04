@@ -15,6 +15,18 @@ pub struct AppRecord {
     pub icon_name: String,
     pub icon_path: Option<String>,
     pub update_info: Option<String>,
+    /// Argumentos extras passados ao AppImage ao abrir.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Variáveis de ambiente extras (K=V) ao abrir.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// "sha256-ok", "pgp-ok", "unverified" ou "mismatch".
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Versão que ficou em <path>.old depois de uma atualização.
+    #[serde(default)]
+    pub previous_version: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
