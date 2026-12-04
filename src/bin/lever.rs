@@ -14,7 +14,11 @@ enum Cmd {
     /// Integra um AppImage no menu de aplicativos
     Integrate { path: PathBuf },
     /// Lista os AppImages integrados
-    List,
+    List {
+        /// Saída em JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a integração
     Remove { id: String },
     /// Verifica e aplica atualização
@@ -58,13 +62,17 @@ fn main() -> Result<()> {
             let rec = lever_core::integrate(&path)?;
             println!("integrado: {} ({}) -> {}", rec.name, rec.id, rec.desktop_path);
         }
-        Cmd::List => {
+        Cmd::List { json } => {
             let apps = lever_core::list()?;
-            if apps.is_empty() {
-                println!("nenhum AppImage integrado");
-            }
-            for a in apps {
-                println!("{:<24} {:<12} {} {}", a.id, a.version, a.name, a.update_info.is_some().then_some("[upd]").unwrap_or(""));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&apps)?);
+            } else {
+                if apps.is_empty() {
+                    println!("nenhum AppImage integrado");
+                }
+                for a in apps {
+                    println!("{:<24} {:<12} {} {}", a.id, a.version, a.name, a.update_info.is_some().then_some("[upd]").unwrap_or(""));
+                }
             }
         }
         Cmd::Remove { id } => {
