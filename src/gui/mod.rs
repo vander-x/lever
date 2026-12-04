@@ -124,6 +124,8 @@ pub struct App {
     toast: Option<String>,
     mode: Mode,
     confirm: Option<String>,
+    progress_id: Option<String>,
+    progress_label: Option<String>,
     source_edit: Option<String>,
     source_repo: String,
     source_pattern: String,
@@ -149,6 +151,8 @@ impl App {
                 Mode::List
             },
             confirm: None,
+            progress_id: None,
+            progress_label: None,
             source_edit: std::env::var("LEVER_START_SOURCE").ok(),
             source_repo: String::new(),
             source_pattern: String::new(),
@@ -194,6 +198,16 @@ pub enum Msg {
     CancelConfirm,
     Update(String),
     UpdateAll,
+    UpdateProgress {
+        id: String,
+        done: usize,
+        total: usize,
+        name: String,
+    },
+    UpdateSummary {
+        updated: Vec<(String, String, String)>,
+        errors: Vec<String>,
+    },
     CheckAll,
     Checked(Vec<(String, Option<String>)>),
     OpenFolder(String),
@@ -281,6 +295,25 @@ pub fn load_items() -> Vec<Item> {
         .collect()
 }
 
+fn update_summary(updated: &[(String, String, String)], errors: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !errors.is_empty() {
+        parts.push(i18n::tf("error: {}", &[&errors.join(" · ")]));
+    }
+    if updated.is_empty() {
+        if errors.is_empty() {
+            parts.push(i18n::t("everything is already up to date"));
+        }
+    } else {
+        let list: Vec<String> = updated
+            .iter()
+            .map(|(name, from, to)| format!("{name} {from} → {to}"))
+            .collect();
+        parts.push(i18n::tf("updated: {}", &[&list.join(" · ")]));
+    }
+    parts.join(" — ")
+}
+
 fn toast_task() -> Task<Msg> {
     Task::perform(
         async {
@@ -299,6 +332,20 @@ fn toast_task() -> Task<Msg> {
 }
 
 /// Observa tema e idioma e repinta quando o Omarchy troca algum dos dois.
+/// Tick periódico: o percentual do download não pode depender de mudar o tema.
+fn tick_watch() -> Subscription<Msg> {
+    Subscription::run_with(1u8, |_| {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if tx.try_send(Msg::Tick).is_err() && tx.is_closed() {
+                break;
+            }
+        });
+        rx
+    })
+}
+
 fn env_watch() -> Subscription<Msg> {
     Subscription::run_with(0u8, |_| {
         let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
@@ -425,28 +472,52 @@ impl App {
             Msg::UpdateAll => {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("checking and updating…").into());
-                Task::perform(
-                    async move {
-                        let mut ok = 0;
-                        let mut errs = Vec::new();
-                        for a in crate::list().unwrap_or_default() {
-                            if a.update_info.is_none() {
-                                continue;
-                            }
-                            match crate::update(&a.id) {
-                                Ok(Some(_)) => ok += 1,
-                                Ok(None) => {}
-                                Err(e) => errs.push(format!("{}: {e:#}", a.id)),
-                            }
+                let (mut tx, rx) = iced::futures::channel::mpsc::channel(64);
+                std::thread::spawn(move || {
+                    let apps: Vec<_> = crate::list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| a.update_info.is_some())
+                        .collect();
+                    let total = apps.len();
+                    let mut updated = Vec::new();
+                    let mut errors = Vec::new();
+                    for (i, a) in apps.into_iter().enumerate() {
+                        let _ = tx.try_send(Msg::UpdateProgress {
+                            id: a.id.clone(),
+                            done: i,
+                            total,
+                            name: a.name.clone(),
+                        });
+                        match crate::update(&a.id) {
+                            Ok(Some(v)) => updated.push((a.name, a.version, v)),
+                            Ok(None) => {}
+                            Err(e) => errors.push(format!("{}: {e:#}", a.name)),
                         }
-                        if errs.is_empty() {
-                            Msg::Toast(i18n::tf("{} app(s) updated", &[&ok.to_string()]))
-                        } else {
-                            Msg::Fail(errs.join(" · "))
-                        }
-                    },
-                    |m| m,
-                )
+                    }
+                    let _ = tx.try_send(Msg::UpdateSummary { updated, errors });
+                });
+                Task::stream(rx)
+            }
+            Msg::UpdateProgress { id, done, total, name } => {
+                let label = i18n::tf(
+                    "updating {}/{}: {}",
+                    &[&(done + 1).to_string(), &total.to_string(), &name],
+                );
+                self.toast = Some(label.clone());
+                self.progress_id = Some(id);
+                self.progress_label = Some(label);
+                Task::none()
+            }
+            Msg::UpdateSummary { updated, errors } => {
+                self.busy = None;
+                self.progress_id = None;
+                self.progress_label = None;
+                self.items = load_items();
+                self.toast = Some(update_summary(&updated, &errors));
+                // sem toast_task: o resultado do "Atualizar tudo" fica na barra
+                // até a próxima ação, em vez de sumir em 4 s
+                Task::none()
             }
             Msg::CheckAll => {
                 self.busy = Some("*".into());
@@ -699,6 +770,20 @@ impl App {
                 Task::none()
             }
             Msg::Tick => {
+                if self.busy.as_deref() == Some("*") {
+                    if let (Some(id), Some(label)) =
+                        (self.progress_id.clone(), self.progress_label.clone())
+                    {
+                        if let Some((read, Some(total))) = crate::update::progress(&id) {
+                            if total > 0 {
+                                let text = format!("{label} · {}%", read * 100 / total);
+                                if self.toast.as_deref() != Some(&text) {
+                                    self.toast = Some(text);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(id) = self.busy.as_deref().filter(|b| *b != "*") {
                     if let Some((read, total)) = crate::update::progress(id) {
                         self.toast = Some(match total {
@@ -1115,6 +1200,7 @@ impl App {
                 line("↑ / ↓", i18n::t("Navigate")),
                 line("Enter", i18n::t("Open selected")),
                 line("Ctrl+O", i18n::t("Add AppImage")),
+                line("Ctrl+U", i18n::t("Update all")),
                 line("F1 / Ctrl+?", i18n::t("This help")),
                 line("Ctrl+Q", i18n::t("Quit")),
                 line("Esc", i18n::t("Close dialog / quit")),
@@ -1463,6 +1549,7 @@ impl App {
                         iced::keyboard::Key::Character(c) if modifiers.control() => match c.as_ref() {
                             "q" | "Q" => Some(Msg::Quit),
                             "o" | "O" => Some(Msg::AddFile),
+                            "u" | "U" => Some(Msg::UpdateAll),
                             "?" => Some(Msg::ToggleHelp),
                             _ => None,
                         },
@@ -1471,6 +1558,7 @@ impl App {
                 }
                 _ => None,
             }),
+            tick_watch(),
             env_watch(),
         ])
     }
@@ -1486,6 +1574,19 @@ mod tests {
         let task = app.update(Msg::Dropped(PathBuf::from("/nao/existe.AppImage")));
         drop(task);
         assert!(app.toast.is_some());
+    }
+
+    #[test]
+    fn resumo_do_atualizar_tudo_mostra_o_que_mudou() {
+        let updated = vec![(
+            "WordCraft".to_string(),
+            "v0.20.0".to_string(),
+            "v0.20.1".to_string(),
+        )];
+        let s = update_summary(&updated, &[]);
+        assert!(s.contains("WordCraft") && s.contains("v0.20.0") && s.contains("v0.20.1"));
+        assert!(!update_summary(&[], &[]).is_empty());
+        assert!(update_summary(&[], &["X: falhou".to_string()]).contains("X: falhou"));
     }
 
     #[test]
