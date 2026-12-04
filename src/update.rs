@@ -235,6 +235,13 @@ fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
         set_progress(id, read, total);
     }
     file.flush()?;
+    // Um corpo que termina antes do anunciado passa pelo read() sem erro; sem
+    // esta comparação um download truncado só seria pego se houvesse .zsync.
+    if let Some(total) = total {
+        if read != total {
+            bail!("download incompleto: {read} de {total} bytes");
+        }
+    }
     Ok(read)
 }
 
@@ -291,11 +298,13 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
         src.owner, src.repo, tag, asset
     );
     let tmp = format!("{}.new", rec.appimage_path);
-    download_to(&url, &rec.id, std::path::Path::new(&tmp))?;
+    if let Err(e) = download_to(&url, &rec.id, std::path::Path::new(&tmp)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     let bytes = fs::read(&tmp)?;
-    let expected_len = Some(bytes.len() as u64);
 
-    if let Err(e) = verify_download(&bytes, expected_len, &src.owner, &src.repo, &tag, asset, &assets)
+    if let Err(e) = verify_download(&bytes, &src.owner, &src.repo, &tag, asset, &assets)
     {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -316,7 +325,10 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
         }
     }
     let tmp = format!("{}.new", rec.appimage_path);
-    download_to(&meta.file_url, &rec.id, std::path::Path::new(&tmp))?;
+    if let Err(e) = download_to(&meta.file_url, &rec.id, std::path::Path::new(&tmp)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     let bytes = fs::read(&tmp)?;
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         let _ = fs::remove_file(&tmp);
@@ -366,7 +378,6 @@ fn zsync_sha1(z: &[u8]) -> Option<String> {
 /// quando a release publica `.zsync`, que o SHA-1 bate.
 fn verify_download(
     bytes: &[u8],
-    expected_len: Option<u64>,
     owner: &str,
     repo: &str,
     tag: &str,
@@ -375,15 +386,6 @@ fn verify_download(
 ) -> Result<()> {
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         bail!("download não é um AppImage (assinatura ELF ausente)");
-    }
-    if let Some(n) = expected_len {
-        if n != bytes.len() as u64 {
-            bail!(
-                "download incompleto: {} de {} bytes",
-                bytes.len(),
-                n
-            );
-        }
     }
     let zsync = format!("{asset}.zsync");
     if assets.iter().any(|a| a == &zsync) {
@@ -651,7 +653,7 @@ mod tests {
 
     #[test]
     fn rejeita_download_que_nao_e_elf() {
-        let err = verify_download(b"<html>erro</html>", None, "o", "r", "v1", "a", &[]).unwrap_err();
+        let err = verify_download(b"<html>erro</html>", "o", "r", "v1", "a", &[]).unwrap_err();
         assert!(err.to_string().contains("ELF"), "{err}");
     }
 }

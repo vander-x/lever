@@ -96,11 +96,20 @@ pub fn update(id: &str) -> Result<Option<String>> {
         // atualiza metadados (nome, ícone, .desktop) a partir do AppImage novo
         let cfg = settings::Settings::load();
         if let Ok(fresh) = install::integrate(Path::new(&rec.appimage_path), &cfg) {
+            // a integração pode ter movido o arquivo para a pasta configurada;
+            // o `.old` da atualização tem que ir junto, senão o revert não acha
+            if fresh.appimage_path != rec.appimage_path {
+                let from = format!("{}.old", rec.appimage_path);
+                if Path::new(&from).exists() {
+                    let _ = std::fs::rename(&from, format!("{}.old", fresh.appimage_path));
+                }
+            }
             if let Some(r) = st.get_mut(id) {
                 r.name = fresh.name;
                 r.icon_path = fresh.icon_path;
                 r.icon_name = fresh.icon_name;
                 r.desktop_path = fresh.desktop_path;
+                r.appimage_path = fresh.appimage_path;
             }
         }
         if let Some(r) = st.get_mut(id) {
@@ -379,6 +388,7 @@ pub fn revert(id: &str) -> Result<()> {
             r.icon_path = fresh.icon_path;
             r.icon_name = fresh.icon_name;
             r.desktop_path = fresh.desktop_path;
+            r.appimage_path = fresh.appimage_path;
             r.version = rec.previous_version.clone().unwrap_or_else(|| "0".into());
             r.previous_version = None;
             let nv = desktop::norm_version(id, &r.version);
