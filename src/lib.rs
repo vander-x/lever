@@ -236,7 +236,11 @@ pub fn import_existing() -> Result<usize> {
         st.upsert(rec);
         added += 1;
     }
-    st.save()?;
+    // sem importação nada mudou: reescrever o estado a cada abertura custava
+    // lock + 13 KB de escrita antes da primeira pintura
+    if added > 0 {
+        st.save()?;
+    }
     Ok(added)
 }
 

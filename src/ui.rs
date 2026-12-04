@@ -263,28 +263,65 @@ pub fn metrics() -> Metrics {
     )));
     let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
     if !c.1 || c.0 != stamp {
-        c.2 = Metrics {
-            radius: hyprland_rounding(),
-            base: shell_base_size(&shell),
-        };
+        c.2.base = shell_base_size(&shell);
         c.0 = stamp;
         c.1 = true;
     }
+    c.2.radius = hyprland_rounding();
     c.2
 }
 
-fn hyprland_rounding() -> f32 {
-    std::process::Command::new("hyprctl")
-        .args(["getoption", "decoration:rounding"])
-        .output()
+static RADIUS: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
+static RADIUS_REFRESHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn radius_cache() -> std::path::PathBuf {
+    crate::install::home().join(".cache/lever/radius")
+}
+
+fn cached_rounding() -> f32 {
+    std::fs::read_to_string(radius_cache())
         .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("int:"))
-                .and_then(|v| v.trim().parse::<f32>().ok())
-        })
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0.0)
+}
+
+/// Raio do Hyprland fora do caminho da primeira pintura: usa o último valor
+/// medido e remede em background. `hyprctl` levava de 16 ms a meio segundo e
+/// segurava o primeiro frame.
+fn hyprland_rounding() -> f32 {
+    if let Ok(v) = RADIUS.lock() {
+        if let Some(v) = *v {
+            return v;
+        }
+    }
+    let cached = cached_rounding();
+    if RADIUS_REFRESHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return cached;
+    }
+    std::thread::spawn(|| {
+        let v = std::process::Command::new("/usr/bin/hyprctl")
+            .args(["getoption", "decoration:rounding"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("int:"))
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+            })
+            .unwrap_or(0.0);
+        let path = radius_cache();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, v.to_string());
+        if let Ok(mut c) = RADIUS.lock() {
+            *c = Some(v);
+        }
+        RADIUS_REFRESHING.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
+    cached
 }
 
 fn shell_base_size(path: &std::path::Path) -> f32 {

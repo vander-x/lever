@@ -110,10 +110,11 @@ pub struct App {
     pub settings: Settings,
 }
 
-impl Default for App {
-    fn default() -> Self {
+impl App {
+    /// Estado vazio: a janela pode aparecer antes de ler o estado e os ícones.
+    fn base() -> Self {
         Self {
-            items: load_items(),
+            items: Vec::new(),
             filter: std::env::var("LEVER_START_FILTER").unwrap_or_default(),
             busy: None,
             toast: None,
@@ -133,6 +134,14 @@ impl Default for App {
             selected: None,
             settings: Settings::load(),
         }
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        let mut app = Self::base();
+        app.items = load_items();
+        app
     }
 }
 
@@ -287,7 +296,7 @@ fn env_watch() -> Subscription<Msg> {
 impl App {
     /// Boot: adota integrações existentes e checa updates se configurado.
     pub fn boot() -> (App, Task<Msg>) {
-        let app = App::default();
+        let app = App::base();
         let check = app.settings.check_updates_on_start;
         // importação e checagem rodam fora da thread da UI (pondo a janela na tela antes)
         let task = Task::perform(
