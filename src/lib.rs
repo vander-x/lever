@@ -2,6 +2,7 @@
 
 pub mod appimage;
 pub mod gui;
+pub mod i18n;
 pub mod desktop;
 pub mod install;
 pub mod settings;

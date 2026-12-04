@@ -38,33 +38,6 @@ fn hex(s: &str, fallback: Color) -> Color {
     }
 }
 
-fn theme_dir() -> Option<std::path::PathBuf> {
-    let slug = std::process::Command::new("omarchy-theme-current")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
-        .filter(|s| !s.is_empty())?;
-    let user = crate::install::home().join(".config/omarchy/themes").join(&slug);
-    let sys = std::path::PathBuf::from("/usr/share/omarchy/themes").join(&slug);
-    [user, sys].into_iter().find(|p| p.join("colors.toml").exists())
-}
-
-fn parse_colors(path: &std::path::Path) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
-    }
-    map
-}
-
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color {
         r: a.r + (b.r - a.r) * t,
@@ -109,71 +82,239 @@ pub const MIN_CONTRAST: f32 = 4.5;
 
 /// Maior contraste entre `a` e `b` sobre `bg`, ajustando se necessário.
 fn readable_on(bg: Color, a: Color, b: Color, toward: Color, min: f32) -> Color {
-    let pick = if contrast_ratio(a, bg) >= contrast_ratio(b, bg) { a } else { b };
+    let pick = if contrast_ratio(a, bg) >= contrast_ratio(b, bg) {
+        a
+    } else {
+        b
+    };
     ensure_contrast(pick, bg, toward, min)
 }
 
 /// Garante contraste sobre as duas superfícies em que o texto aparece.
 fn readable_on_both(bg1: Color, bg2: Color, c: Color, toward: Color, min: f32) -> Color {
-    let worst = if contrast_ratio(c, bg1) <= contrast_ratio(c, bg2) { bg1 } else { bg2 };
+    let worst = if contrast_ratio(c, bg1) <= contrast_ratio(c, bg2) {
+        bg1
+    } else {
+        bg2
+    };
     ensure_contrast(c, worst, toward, min)
 }
 
-static PAL: OnceLock<Pal> = OnceLock::new();
-
-pub fn pal() -> Pal {
-    *PAL.get_or_init(|| {
-        let fallback = Pal {
-            window: hex("#0B0C16", Color::from_rgb8(11, 12, 22)),
-            surface: hex("#151828", Color::from_rgb8(21, 24, 40)),
-            surface_hi: hex("#1f253a", Color::from_rgb8(31, 37, 58)),
-            border: hex("#2d3450", Color::from_rgb8(45, 52, 80)),
-            text: hex("#ddf7ff", Color::from_rgb8(221, 247, 255)),
-            text_dim: hex("#8a90b0", Color::from_rgb8(138, 144, 176)),
-            accent: hex("#82FB9C", Color::from_rgb8(130, 251, 156)),
-            on_accent: Color::from_rgb8(8, 12, 10),
-            danger: hex("#e06c75", Color::from_rgb8(224, 108, 117)),
-            success: hex("#4fe88f", Color::from_rgb8(79, 232, 143)),
-        };
-
-        let Some(dir) = theme_dir() else { return fallback };
-        let c = parse_colors(&dir.join("colors.toml"));
-        let get = |k: &str, def: Color| c.get(k).map(|v| hex(v, def)).unwrap_or(def);
-
-        let window = get("background", fallback.window);
-        let surface = get("lighter_background", mix(window, fallback.text, 0.06));
-        let surface_hi = get("selection", mix(window, fallback.text, 0.12));
-        let text = get("foreground", fallback.text);
-        let text_dim = get("dark_foreground", mix(text, window, 0.45));
-        let accent = get("accent", fallback.accent);
-
-        Pal {
-            window,
-            surface,
-            surface_hi,
-            border: mix(window, text, 0.16),
-            text,
-            text_dim,
-            accent,
-            on_accent: readable_on(
-                accent,
-                Color::from_rgb8(8, 10, 12),
-                Color::from_rgb8(250, 250, 252),
-                if luminance(accent) > 0.5 { Color::BLACK } else { Color::WHITE },
-                MIN_CONTRAST,
-            ),
-            danger: {
-                let c = get("red", fallback.danger);
-                // alguns temas usam "red" para outra cor (ex.: verde neon)
-                let c = if c.g > c.r * 1.1 { hex("#ff5f66", fallback.danger) } else { c };
-                readable_on_both(window, surface, c, text, MIN_CONTRAST)
-            },
-            success: get("green", fallback.success),
-        }
-    })
+/// Onde o Omarchy publica o tema atual (symlink trocado a cada theme set).
+fn theme_file() -> std::path::PathBuf {
+    let current = crate::install::home().join(".local/state/omarchy/current/theme/colors.toml");
+    if current.exists() {
+        return current;
+    }
+    // compatibilidade com instalações antigas
+    theme_dir()
+        .map(|d| d.join("colors.toml"))
+        .unwrap_or(current)
 }
 
-/// Paleta calculada a partir de um diretório de tema do Omarchy.
+fn theme_dir() -> Option<std::path::PathBuf> {
+    let slug = std::process::Command::new("omarchy-theme-current")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+        .filter(|s| !s.is_empty())?;
+    let user = crate::install::home().join(".config/omarchy/themes").join(&slug);
+    let sys = std::path::PathBuf::from("/usr/share/omarchy/themes").join(&slug);
+    [user, sys].into_iter().find(|p| p.join("colors.toml").exists())
+}
+
+/// Marca de mudança: o symlink do tema e o colors.toml que ele aponta.
+pub fn theme_stamp() -> Option<(u128, u128)> {
+    fn t(p: &std::path::Path, follow: bool) -> u128 {
+        let md = if follow { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) };
+        md.and_then(|m| m.modified()).ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+    let theme = crate::install::home().join(".local/state/omarchy/current/theme");
+    let c = theme_file();
+    Some((t(&theme, false), t(&c, true)))
+}
+
+fn parse_colors(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn parse_colors_file(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    parse_colors(path)
+}
+
+fn fallback_pal() -> Pal {
+    Pal {
+        window: hex("#0B0C16", Color::from_rgb8(11, 12, 22)),
+        surface: hex("#151828", Color::from_rgb8(21, 24, 40)),
+        surface_hi: hex("#1f253a", Color::from_rgb8(31, 37, 58)),
+        border: hex("#2d3450", Color::from_rgb8(45, 52, 80)),
+        text: hex("#ddf7ff", Color::from_rgb8(221, 247, 255)),
+        text_dim: hex("#8a90b0", Color::from_rgb8(138, 144, 176)),
+        accent: hex("#82FB9C", Color::from_rgb8(130, 251, 156)),
+        on_accent: Color::from_rgb8(8, 12, 10),
+        danger: hex("#e06c75", Color::from_rgb8(224, 108, 117)),
+        success: hex("#4fe88f", Color::from_rgb8(79, 232, 143)),
+    }
+}
+
+fn build_pal(path: &std::path::Path) -> Pal {
+    let fallback = fallback_pal();
+    let c = parse_colors_file(path);
+    if c.is_empty() {
+        return fallback;
+    }
+    let get = |k: &str, def: Color| c.get(k).map(|v| hex(v, def)).unwrap_or(def);
+
+    let window = get("background", fallback.window);
+    let surface = get("lighter_background", mix(window, fallback.text, 0.06));
+    let surface_hi = get("selection", mix(window, fallback.text, 0.12));
+    let text = get("foreground", fallback.text);
+    let text_dim = get("dark_foreground", mix(text, window, 0.45));
+    let accent = get("accent", fallback.accent);
+
+    Pal {
+        window,
+        surface,
+        surface_hi,
+        border: mix(window, text, 0.16),
+        text,
+        text_dim,
+        accent,
+        on_accent: readable_on(
+            accent,
+            Color::from_rgb8(8, 10, 12),
+            Color::from_rgb8(250, 250, 252),
+            if luminance(accent) > 0.5 { Color::BLACK } else { Color::WHITE },
+            MIN_CONTRAST,
+        ),
+        danger: {
+            let c = get("red", fallback.danger);
+            // alguns temas usam "red" para outra cor (ex.: verde neon)
+            let c = if c.g > c.r * 1.1 { hex("#ff5f66", fallback.danger) } else { c };
+            readable_on_both(window, surface, c, text, MIN_CONTRAST)
+        },
+        success: get("green", fallback.success),
+    }
+}
+
+struct CachedPal {
+    stamp: Option<(u128, u128)>,
+    initialized: bool,
+    pal: Pal,
+}
+
+static PAL: OnceLock<std::sync::Mutex<CachedPal>> = OnceLock::new();
+
+/// Paleta do tema atual, recalculada quando o tema muda.
+pub fn pal() -> Pal {
+    let stamp = theme_stamp();
+    let cell = PAL.get_or_init(|| std::sync::Mutex::new(CachedPal {
+        stamp: None,
+        initialized: false,
+        pal: fallback_pal(),
+    }));
+    let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.initialized || c.stamp != stamp {
+        c.pal = build_pal(&theme_file());
+        c.stamp = stamp;
+        c.initialized = true;
+    }
+    c.pal
+}
+
+/// Métricas do desktop: raio de canto do Hyprland e tamanho base do texto.
+#[derive(Clone, Copy)]
+pub struct Metrics {
+    pub radius: f32,
+    pub base: f32,
+}
+
+static METRICS: OnceLock<std::sync::Mutex<(Option<(u128, u128)>, bool, Metrics)>> = OnceLock::new();
+
+pub fn metrics() -> Metrics {
+    let theme = theme_stamp().unwrap_or_default();
+    let shell = crate::install::home().join(".config/omarchy/shell.toml");
+    let shell_stamp = std::fs::metadata(&shell)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stamp = Some((theme.0, theme.1 ^ shell_stamp));
+    let cell = METRICS.get_or_init(|| std::sync::Mutex::new((
+        None,
+        false,
+        Metrics { radius: 0.0, base: 12.0 },
+    )));
+    let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.1 || c.0 != stamp {
+        c.2 = Metrics {
+            radius: hyprland_rounding(),
+            base: shell_base_size(&shell),
+        };
+        c.0 = stamp;
+        c.1 = true;
+    }
+    c.2
+}
+
+fn hyprland_rounding() -> f32 {
+    std::process::Command::new("hyprctl")
+        .args(["getoption", "decoration:rounding"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("int:"))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+        })
+        .unwrap_or(0.0)
+}
+
+fn shell_base_size(path: &std::path::Path) -> f32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("base-size"))
+                .and_then(|v| v.split('=').nth(1))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+        })
+        .unwrap_or(12.0)
+}
+
+/// Escala um tamanho de fonte do app pelo tamanho base do desktop.
+pub fn px(size: f32) -> f32 {
+    (size * metrics().base / 12.0).max(8.0)
+}
+
+/// Raio para painéis e cards.
+pub fn radius_panel() -> f32 {
+    metrics().radius
+}
+
+/// Raio para elementos pequenos (pills, botões, inputs).
+pub fn radius_small() -> f32 {
+    metrics().radius.min(4.0)
+}
+
+/// Paleta calculada a partir de um diretório de tema do Omarchy./// Paleta calculada a partir de um diretório de tema do Omarchy.
 pub fn palette_for(dir: &std::path::Path) -> Option<Pal> {
     let c = parse_colors(&dir.join("colors.toml"));
     if c.is_empty() {
@@ -251,7 +392,22 @@ pub fn card(_t: &Theme) -> container::Style {
         border: Border {
             color: p.border,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: radius_panel().into(),
+        },
+        snap: false,
+        ..container::Style::default()
+    }
+}
+
+/// Card em foco pelo teclado.
+pub fn card_selected(_t: &Theme) -> container::Style {
+    let p = pal();
+    container::Style {
+        background: Some(Background::Color(p.surface_hi)),
+        border: Border {
+            color: p.accent,
+            width: 1.0,
+            radius: radius_panel().into(),
         },
         snap: false,
         ..container::Style::default()
@@ -266,7 +422,7 @@ pub fn toast(_t: &Theme) -> container::Style {
         border: Border {
             color: p.accent,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: radius_panel().into(),
         },
         shadow: Shadow {
             color: Color::from_rgba8(0, 0, 0, 0.35),
@@ -286,7 +442,7 @@ pub fn pill(_t: &Theme) -> container::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 6.0.into(),
+            radius: radius_small().into(),
         },
         text_color: Some(p.text_dim),
         snap: false,
@@ -311,7 +467,7 @@ pub fn primary(_t: &Theme, status: button::Status) -> button::Style {
         } else {
             p.on_accent
         },
-        border: radius(8.0),
+        border: radius(radius_small()),
         ..button::Style::default()
     }
 }
@@ -330,7 +486,7 @@ pub fn ghost(_t: &Theme, status: button::Status) -> button::Style {
         } else {
             p.text
         },
-        border: radius(8.0),
+        border: radius(radius_small()),
         ..button::Style::default()
     }
 }
@@ -345,7 +501,7 @@ pub fn danger(_t: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: bg,
         text_color: p.danger,
-        border: radius(8.0),
+        border: radius(radius_small()),
         ..button::Style::default()
     }
 }
@@ -360,7 +516,7 @@ pub fn input(_t: &Theme, status: text_input::Status) -> text_input::Style {
         border: Border {
             color: if focused { p.accent } else { p.border },
             width: 1.0,
-            radius: 8.0.into(),
+            radius: radius_small().into(),
         },
         icon: p.text_dim,
         placeholder: p.text_dim,
@@ -389,7 +545,7 @@ pub fn check(_t: &Theme, status: checkbox::Status) -> checkbox::Style {
         border: Border {
             color: if checked { p.accent } else { p.border },
             width: 1.0,
-            radius: 6.0.into(),
+            radius: radius_small().into(),
         },
         text_color: Some(p.text),
     }
@@ -420,7 +576,7 @@ pub fn scroll(_t: &Theme, _s: scrollable::Status) -> scrollable::Style {
         scroller: scrollable::Scroller {
             background: Background::Color(mix(p.border, p.text, 0.15)),
             border: Border {
-                radius: 4.0.into(),
+                radius: radius_small().into(),
                 ..Border::default()
             },
         },
@@ -433,7 +589,7 @@ pub fn scroll(_t: &Theme, _s: scrollable::Status) -> scrollable::Style {
         auto_scroll: scrollable::AutoScroll {
             background: Background::Color(p.surface_hi),
             border: Border {
-                radius: 8.0.into(),
+                radius: radius_small().into(),
                 ..Border::default()
             },
             shadow: Shadow::default(),

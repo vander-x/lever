@@ -1,18 +1,32 @@
 //! Estado e interface da GUI (iced).
 
+use crate::i18n;
 use crate::settings::Settings;
 use crate::ui;
 use iced::widget::{
-    button, checkbox, column, container, image, row, rule, scrollable, svg, text, text_input, Space,
+    button, checkbox, column, container, image, row, rule, scrollable, svg, text_input, Space,
 };
 use iced::{Alignment, Element, Font, Length, Subscription, Task};
 use std::path::PathBuf;
 use std::time::Duration;
 
+const BODY: Font = Font {
+    family: iced::font::Family::Name("Fira Sans"),
+    ..Font::DEFAULT
+};
+
 const SEMIBOLD: Font = Font {
+    family: iced::font::Family::Name("Fira Sans"),
     weight: iced::font::Weight::Semibold,
     ..Font::DEFAULT
 };
+
+/// Texto com a fonte do Omarchy (Fira Sans), não a serif de fallback.
+fn tx<'a>(
+    s: impl iced::widget::text::IntoFragment<'a>,
+) -> iced::widget::Text<'a, iced::Theme, iced::Renderer> {
+    iced::widget::text(s).font(BODY)
+}
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -87,6 +101,8 @@ pub struct App {
     source_edit: Option<String>,
     source_repo: String,
     source_pattern: String,
+    help: bool,
+    selected: Option<usize>,
     pub settings: Settings,
 }
 
@@ -106,6 +122,8 @@ impl Default for App {
             source_edit: std::env::var("LEVER_START_SOURCE").ok(),
             source_repo: String::new(),
             source_pattern: String::new(),
+            help: false,
+            selected: None,
             settings: Settings::load(),
         }
     }
@@ -148,6 +166,11 @@ pub enum Msg {
     Toast(String),
     Fail(String),
     ClearToast,
+    Tick,
+    ToggleHelp,
+    MoveSel(i32),
+    OpenSelected,
+    Quit,
     Esc,
 }
 
@@ -222,6 +245,28 @@ fn toast_task() -> Task<Msg> {
     )
 }
 
+/// Observa tema e idioma e repinta quando o Omarchy troca algum dos dois.
+fn env_watch() -> Subscription<Msg> {
+    Subscription::run_with(0u8, |_| {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        std::thread::spawn(move || {
+            let mut last = (ui::theme_stamp(), i18n::lang());
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = (ui::theme_stamp(), i18n::lang());
+                if now != last {
+                    last = now;
+                    let _ = tx.try_send(Msg::Tick);
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
+            }
+        });
+        rx
+    })
+}
+
 impl App {
     /// Boot: adota integrações existentes e checa updates se configurado.
     pub fn boot() -> (App, Task<Msg>) {
@@ -272,11 +317,11 @@ impl App {
             Msg::Picked(Some(path)) => self.update(Msg::Dropped(path)),
             Msg::Picked(None) => Task::none(),
             Msg::Dropped(path) => {
-                self.toast = Some(format!("integrando {}…", path.display()));
+                self.toast = Some(i18n::tf("integrating {}…", &[&path.display().to_string()]));
                 Task::perform(
                     async move {
                         match crate::integrate(&path) {
-                            Ok(rec) => Msg::Toast(format!("{} integrado", rec.name)),
+                            Ok(rec) => Msg::Toast(i18n::tf("{} integrated", &[&rec.name])),
                             Err(e) => Msg::Fail(format!("{e:#}")),
                         }
                     },
@@ -298,7 +343,7 @@ impl App {
             Msg::ConfirmRemove(id) => Task::perform(
                 async move {
                     match crate::remove(&id) {
-                        Ok(()) => Msg::Toast(format!("{id} removido")),
+                        Ok(()) => Msg::Toast(i18n::tf("{} removed", &[&id])),
                         Err(e) => Msg::Fail(format!("{e:#}")),
                     }
                 },
@@ -306,12 +351,12 @@ impl App {
             ),
             Msg::Update(id) => {
                 self.busy = Some(id.clone());
-                self.toast = Some(format!("atualizando {id}…"));
+                self.toast = Some(i18n::tf("updating {}…", &[&id]));
                 Task::perform(
                     async move {
                         match crate::update(&id) {
-                            Ok(Some(v)) => Msg::Toast(format!("{id} atualizado para {v}")),
-                            Ok(None) => Msg::Toast(format!("{id} já está atualizado")),
+                            Ok(Some(v)) => Msg::Toast(i18n::tf("{} updated to {}", &[&id, &v])),
+                            Ok(None) => Msg::Toast(i18n::tf("{} is already up to date", &[&id])),
                             Err(e) => Msg::Fail(format!("{id}: {e:#}")),
                         }
                     },
@@ -320,7 +365,7 @@ impl App {
             }
             Msg::UpdateAll => {
                 self.busy = Some("*".into());
-                self.toast = Some("verificando e atualizando…".into());
+                self.toast = Some(i18n::t("checking and updating…").into());
                 Task::perform(
                     async move {
                         let mut ok = 0;
@@ -336,7 +381,7 @@ impl App {
                             }
                         }
                         if errs.is_empty() {
-                            Msg::Toast(format!("{ok} app(s) atualizado(s)"))
+                            Msg::Toast(i18n::tf("{} app(s) updated", &[&ok.to_string()]))
                         } else {
                             Msg::Fail(errs.join(" · "))
                         }
@@ -346,7 +391,7 @@ impl App {
             }
             Msg::CheckAll => {
                 self.busy = Some("*".into());
-                self.toast = Some("consultando atualizações…".into());
+                self.toast = Some(i18n::t("querying updates…").into());
                 Task::perform(
                     async move {
                         let mut out = Vec::new();
@@ -380,11 +425,11 @@ impl App {
                 // não recarrega os itens aqui: isso apagaria os new_version marcados
                 self.busy = None;
                 self.toast = Some(if list.is_empty() {
-                    "nenhum app tem fonte de atualização — use \"Fonte\"".into()
+                    i18n::t("no app has an update source — use \"Source\"").into()
                 } else if n == 0 {
-                    "tudo atualizado".into()
+                    i18n::t("everything is up to date").into()
                 } else {
-                    format!("{n} atualização(ões) disponível(is)")
+                    i18n::tf("{} update(s) available", &[&n.to_string()])
                 });
                 toast_task()
             }
@@ -427,17 +472,17 @@ impl App {
                 let repo = self.source_repo.trim().to_string();
                 let pat = self.source_pattern.trim().to_string();
                 if !repo.contains('/') {
-                    return self.say("use o formato dono/repositório".into());
+                    return self.say(i18n::t("use the owner/repository format"));
                 }
                 self.source_edit = None;
                 self.busy = Some(id.clone());
-                self.toast = Some("consultando repositório…".into());
+                self.toast = Some(i18n::t("querying repository…").into());
                 let pat = if pat.is_empty() { None } else { Some(pat) };
                 Task::perform(
                     async move {
                         match crate::set_update(&id, &repo, pat.as_deref()) {
-                            Ok(()) => Msg::Toast(format!("fonte de update definida: {repo}")),
-                            Err(e) => Msg::Fail(format!("erro: {e:#}")),
+                            Ok(()) => Msg::Toast(i18n::tf("update source set: {}", &[&repo])),
+                            Err(e) => Msg::Fail(format!("{e:#}")),
                         }
                     },
                     |m| m,
@@ -472,13 +517,36 @@ impl App {
                 Task::none()
             }
             Msg::Toast(t) => self.say(t),
-            Msg::Fail(e) => self.say(format!("erro: {e}")),
+            Msg::Fail(e) => self.say(i18n::tf("error: {}", &[&e])),
             Msg::ClearToast => {
                 self.toast = None;
                 Task::none()
             }
+            Msg::Tick => Task::none(),
+            Msg::ToggleHelp => {
+                self.help = !self.help;
+                Task::none()
+            }
+            Msg::Quit => iced::exit(),
+            Msg::MoveSel(delta) => {
+                let n = self.visible().len();
+                if n > 0 {
+                    let cur = self.selected.unwrap_or(0) as i64 + delta as i64;
+                    self.selected = Some(cur.clamp(0, n as i64 - 1) as usize);
+                }
+                Task::none()
+            }
+            Msg::OpenSelected => match self.visible().get(self.selected.unwrap_or(0)) {
+                Some(item) => {
+                    let path = format!("{}/{}", item.folder, item.file);
+                    self.update(Msg::Launch(path))
+                }
+                None => Task::none(),
+            },
             Msg::Esc => {
-                if self.mode == Mode::Settings {
+                if self.help {
+                    self.help = false;
+                } else if self.mode == Mode::Settings {
                     self.mode = Mode::List;
                 }
                 self.confirm = None;
@@ -488,6 +556,9 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
+        if self.help {
+            return self.view_help();
+        }
         if self.source_edit.is_some() {
             return self.view_source();
         }
@@ -508,41 +579,45 @@ impl App {
             .unwrap_or_else(|| id.clone());
 
         let header = row![
-            button(text("←").size(16))
+            button(tx("←").size(ui::px(16.0)))
                 .on_press(Msg::SourceCancel)
                 .padding([6, 12])
                 .style(ui::ghost),
             column![
-                text("Fonte de atualização").size(20).font(SEMIBOLD).color(p.text),
-                text(name).size(12).color(p.text_dim),
+                tx(i18n::t("Update source")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
+                tx(name).size(ui::px(12.0)).color(p.text_dim),
             ]
             .spacing(1),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
 
+        let repo_hint = i18n::t("e.g. localsend/localsend");
+        let pattern_hint = i18n::t("e.g. App-*-x86_64.AppImage");
         let body = container(
             column![
-                text("Repositório no GitHub (dono/repo)").size(13).color(p.text_dim),
-                text_input("ex.: localsend/localsend", &self.source_repo)
+                tx(i18n::t("GitHub repository (owner/repo)")).size(ui::px(13.0)).color(p.text_dim),
+                text_input(repo_hint.as_str(), &self.source_repo)
+                    .font(BODY)
                     .on_input(Msg::SourceRepo)
                     .padding([8, 12])
-                    .size(13)
+                    .size(ui::px(13.0))
                     .style(ui::input),
                 Space::new().height(4),
-                text("Padrão do arquivo (opcional, aceita *)").size(13).color(p.text_dim),
-                text_input("ex.: App-*-x86_64.AppImage", &self.source_pattern)
+                tx(i18n::t("File pattern (optional, accepts *)")).size(ui::px(13.0)).color(p.text_dim),
+                text_input(pattern_hint.as_str(), &self.source_pattern)
+                    .font(BODY)
                     .on_input(Msg::SourcePattern)
                     .padding([8, 12])
-                    .size(13)
+                    .size(ui::px(13.0))
                     .style(ui::input),
                 Space::new().height(6),
                 row![
-                    button(text("Salvar").size(13))
+                    button(tx(i18n::t("Save")).size(ui::px(13.0)))
                         .on_press(Msg::SourceSave)
                         .padding([9, 16])
                         .style(ui::primary),
-                    button(text("Cancelar").size(13))
+                    button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
                         .on_press(Msg::SourceCancel)
                         .padding([9, 14])
                         .style(ui::ghost),
@@ -579,35 +654,40 @@ impl App {
         let n = self.items.len();
         let upd = self.items.iter().filter(|i| i.new_version.is_some()).count();
         let subtitle = if upd > 0 {
-            format!("{n} AppImages · {upd} atualizações disponíveis")
+            i18n::tf(
+                "{} AppImages · {} updates available",
+                &[&n.to_string(), &upd.to_string()],
+            )
         } else {
-            format!("{n} AppImages integrados")
+            i18n::tf("{} AppImages integrated", &[&n.to_string()])
         };
 
         let logo: Element<'_, Msg> = self.logo(30.0);
 
         let title = column![
-            text("Lever").size(20).font(SEMIBOLD).color(p.text),
-            text(subtitle).size(12).color(p.text_dim),
+            tx("Lever").size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
+            tx(subtitle).size(ui::px(12.0)).color(p.text_dim),
         ]
         .spacing(1);
 
+        let search_hint = i18n::t("Search app…");
         let actions = row![
-            text_input("Buscar app…", &self.filter)
+            text_input(search_hint.as_str(), &self.filter)
+                    .font(BODY)
                 .on_input(Msg::Filter)
                 .padding([8, 12])
-                .size(13)
+                .size(ui::px(13.0))
                 .width(200)
                 .style(ui::input),
-            button(text("Adicionar").size(13))
+            button(tx(i18n::t("Add")).size(ui::px(13.0)))
                 .on_press(Msg::AddFile)
                 .padding([8, 14])
                 .style(ui::primary),
-            button(text("Atualizar tudo").size(13))
+            button(tx(i18n::t("Update all")).size(ui::px(13.0)))
                 .on_press_maybe((!self.items.is_empty()).then_some(Msg::UpdateAll))
                 .padding([8, 12])
                 .style(ui::ghost),
-            button(text("Ajustes").size(13))
+            button(tx(i18n::t("Settings")).size(ui::px(13.0)))
                 .on_press(Msg::ShowSettings)
                 .padding([8, 12])
                 .style(ui::ghost),
@@ -631,7 +711,7 @@ impl App {
         if let Some(nv) = &item.new_version {
             if !busy {
                 actions = actions.push(
-                    button(text(format!("Atualizar para {nv}")).size(12))
+                    button(tx(i18n::tf("Update to {}", &[nv])).size(ui::px(12.0)))
                         .on_press(Msg::Update(item.id.clone()))
                         .padding([6, 10])
                         .style(ui::primary),
@@ -641,19 +721,19 @@ impl App {
 
         actions = actions
             .push(
-                button(text("Abrir").size(12))
+                button(tx(i18n::t("Open")).size(ui::px(12.0)))
                     .on_press(Msg::Launch(format!("{}/{}", item.folder, item.file)))
                     .padding([6, 10])
                     .style(ui::ghost),
             )
             .push(
-                button(text("Pasta").size(12))
+                button(tx(i18n::t("Folder")).size(ui::px(12.0)))
                     .on_press(Msg::OpenFolder(item.folder.clone()))
                     .padding([6, 10])
                     .style(ui::ghost),
             )
             .push(
-                button(text("Fonte").size(12))
+                button(tx(i18n::t("Source")).size(ui::px(12.0)))
                     .on_press(Msg::SourceEdit(item.id.clone()))
                     .padding([6, 10])
                     .style(ui::ghost),
@@ -662,20 +742,20 @@ impl App {
         if self.confirm.as_deref() == Some(item.id.as_str()) {
             actions = actions
                 .push(
-                    button(text("Confirmar").size(12))
+                    button(tx(i18n::t("Confirm")).size(ui::px(12.0)))
                         .on_press(Msg::ConfirmRemove(item.id.clone()))
                         .padding([6, 10])
                         .style(ui::danger),
                 )
                 .push(
-                    button(text("Cancelar").size(12))
+                    button(tx(i18n::t("Cancel")).size(ui::px(12.0)))
                         .on_press(Msg::CancelConfirm)
                         .padding([6, 10])
                         .style(ui::ghost),
                 );
         } else {
             actions = actions.push(
-                button(text("Remover").size(12))
+                button(tx(i18n::t("Remove")).size(ui::px(12.0)))
                     .on_press_maybe((!busy).then(|| Msg::Remove(item.id.clone())))
                     .padding([6, 10])
                     .style(ui::danger),
@@ -696,8 +776,53 @@ impl App {
         });
         match icon {
             Some(Icon::Svg(h)) => svg(h.clone()).width(size).height(size).into(),
-            _ => text("◆").size(size * 0.8).color(ui::pal().accent).into(),
+            _ => tx("◆").size(size * 0.8).color(ui::pal().accent).into(),
         }
+    }
+
+    fn visible(&self) -> Vec<&Item> {
+        let filter = self.filter.to_lowercase();
+        self.items
+            .iter()
+            .filter(|i| filter.is_empty() || i.name.to_lowercase().contains(&filter))
+            .collect()
+    }
+
+    fn view_help(&self) -> Element<'_, Msg> {
+        let p = ui::pal();
+        let line = |key: &'static str, label: String| {
+            row![
+                tx(key).size(ui::px(12.0)).width(90).color(p.text_dim),
+                tx(label).size(ui::px(13.0)).color(p.text),
+            ]
+            .spacing(14)
+        };
+        let card = container(
+            column![
+                tx(i18n::t("Keyboard shortcuts"))
+                    .size(ui::px(18.0))
+                    .font(SEMIBOLD)
+                    .color(p.text),
+                Space::new().height(4),
+                line("↑ / ↓", i18n::t("Navigate")),
+                line("Enter", i18n::t("Open selected")),
+                line("Ctrl+O", i18n::t("Add AppImage")),
+                line("F1 / Ctrl+?", i18n::t("This help")),
+                line("Ctrl+Q", i18n::t("Quit")),
+                line("Esc", i18n::t("Close dialog / quit")),
+            ]
+            .spacing(7),
+        )
+        .padding(20)
+        .style(ui::card);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(ui::root)
+            .into()
     }
 
     fn view_list(&self) -> Element<'_, Msg> {
@@ -711,6 +836,7 @@ impl App {
             {
                 continue;
             }
+            let selected = self.selected == Some(shown);
             shown += 1;
             let busy = self.busy.as_deref() == Some(item.id.as_str())
                 || self.busy.as_deref() == Some("*");
@@ -725,7 +851,7 @@ impl App {
 
             let version = clean_version(&item.version, &item.id);
 
-            let version_pill = container(text(version).size(11).color(p.text_dim))
+            let version_pill = container(tx(version).size(ui::px(11.0)).color(p.text_dim))
                 .padding([2, 7])
                 .style(ui::pill);
 
@@ -733,7 +859,7 @@ impl App {
                 container(
                     row![
                         icon_el,
-                        text(&item.name).size(14).font(SEMIBOLD).color(p.text),
+                        tx(&item.name).size(ui::px(14.0)).font(SEMIBOLD).color(p.text),
                         version_pill,
                         Space::new().width(Length::Fill),
                         self.row_actions(item, busy),
@@ -742,19 +868,25 @@ impl App {
                     .align_y(Alignment::Center),
                 )
                 .padding([7, 10])
-                .style(ui::card),
+                .style(move |t| {
+                    if selected {
+                        ui::card_selected(t)
+                    } else {
+                        ui::card(t)
+                    }
+                }),
             );
         }
 
         let content: Element<'_, Msg> = if self.items.is_empty() {
             let empty = column![
                 self.logo(64.0),
-                text("Nenhum AppImage integrado").size(16).font(SEMIBOLD).color(p.text),
-                text("Adicione um arquivo .AppImage ou arraste-o para esta janela.")
-                    .size(13)
+                tx(i18n::t("No AppImage integrated")).size(ui::px(16.0)).font(SEMIBOLD).color(p.text),
+                tx(i18n::t("Add an .AppImage file or drag it into this window."))
+                    .size(ui::px(13.0))
                     .color(p.text_dim),
                 Space::new().height(6),
-                button(text("Adicionar AppImage").size(13))
+                button(tx(i18n::t("Add AppImage")).size(ui::px(13.0)))
                     .on_press(Msg::AddFile)
                     .padding([9, 16])
                     .style(ui::primary),
@@ -770,8 +902,8 @@ impl App {
         } else if shown == 0 {
             container(
                 column![
-                    text("Nada encontrado").size(15).font(SEMIBOLD).color(p.text),
-                    text("Ajuste o filtro de busca.").size(13).color(p.text_dim),
+                    tx(i18n::t("Nothing found")).size(ui::px(15.0)).font(SEMIBOLD).color(p.text),
+                    tx(i18n::t("Adjust the search filter.")).size(ui::px(13.0)).color(p.text_dim),
                 ]
                 .spacing(4)
                 .align_x(Alignment::Center),
@@ -789,17 +921,17 @@ impl App {
         };
 
         let footer: Element<'_, Msg> = match &self.toast {
-            Some(t) => container(text(t).size(13).color(p.text))
+            Some(t) => container(tx(t).size(ui::px(13.0)).color(p.text))
                 .padding([9, 14])
                 .style(ui::toast)
                 .into(),
             None => container(
-                text(if self.items.is_empty() {
-                    "Arraste um .AppImage aqui para integrar."
+                tx(if self.items.is_empty() {
+                    i18n::t("Drag an .AppImage here to integrate.")
                 } else {
-                    "Esc fecha os ajustes · arraste um .AppImage para integrar"
+                    i18n::t("Esc closes settings · drag an .AppImage to integrate")
                 })
-                .size(12)
+                .size(ui::px(12.0))
                 .color(p.text_dim),
             )
             .into(),
@@ -826,21 +958,21 @@ impl App {
     }
 
     fn setting_row<'a>(
-        label: &'a str,
-        desc: &'a str,
+        label: String,
+        desc: String,
         value: bool,
         which: Toggle,
     ) -> Element<'a, Msg> {
         let p = ui::pal();
         row![
             column![
-                text(label).size(14).color(p.text),
-                text(desc).size(12).color(p.text_dim),
+                tx(label).size(ui::px(14.0)).color(p.text),
+                tx(desc).size(ui::px(12.0)).color(p.text_dim),
             ]
             .spacing(2)
             .width(Length::Fill),
             checkbox(value)
-                .size(22)
+                .size(ui::px(22.0))
                 .style(ui::check)
                 .on_toggle(move |v| Msg::Toggle(which, v)),
         ]
@@ -849,9 +981,9 @@ impl App {
         .into()
     }
 
-    fn section<'a>(title: &'a str, rows: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+    fn section<'a>(title: String, rows: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
         let p = ui::pal();
-        let mut col = column![text(title).size(12).font(SEMIBOLD).color(p.text_dim)].spacing(10);
+        let mut col = column![tx(title).size(ui::px(12.0)).font(SEMIBOLD).color(p.text_dim)].spacing(10);
         for r in rows {
             col = col.push(r);
         }
@@ -862,14 +994,14 @@ impl App {
         let p = ui::pal();
 
         let header = row![
-            button(text("←").size(16))
+            button(tx("←").size(ui::px(16.0)))
                 .on_press(Msg::ShowList)
                 .padding([6, 12])
                 .style(ui::ghost),
             column![
-                text("Ajustes").size(20).font(SEMIBOLD).color(p.text),
-                text("Comportamento da integração e das atualizações")
-                    .size(12)
+                tx(i18n::t("Settings")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
+                tx(i18n::t("Integration behavior and update checks"))
+                    .size(ui::px(12.0))
                     .color(p.text_dim),
             ]
             .spacing(1),
@@ -877,18 +1009,18 @@ impl App {
         .spacing(12)
         .align_y(Alignment::Center);
 
-        let folder = text(self.settings.appimages_folder.clone())
-            .size(13)
+        let folder = tx(self.settings.appimages_folder.clone())
+            .size(ui::px(13.0))
             .color(p.text);
 
         let integracao = Self::section(
-            "INTEGRAÇÃO",
+            i18n::t("INTEGRATION"),
             vec![
                 row![
                     column![
-                        text("Pasta dos AppImages").size(14).color(p.text),
-                        text("Onde os arquivos são guardados após integrar")
-                            .size(12)
+                        tx(i18n::t("AppImages folder")).size(ui::px(14.0)).color(p.text),
+                        tx(i18n::t("Where files are kept after integrating"))
+                            .size(ui::px(12.0))
                             .color(p.text_dim),
                     ]
                     .spacing(2)
@@ -900,20 +1032,20 @@ impl App {
                 .into(),
                 rule::horizontal(1).into(),
                 Self::setting_row(
-                    "Mover ao integrar",
-                    "Move o arquivo para a pasta padrão",
+                    i18n::t("Move on integrate"),
+                    i18n::t("Moves the file to the default folder"),
                     self.settings.move_on_integrate,
                     Toggle::Move,
                 ),
                 Self::setting_row(
-                    "Gerenciar fora da pasta",
-                    "Permite integrar AppImages de qualquer diretório",
+                    i18n::t("Manage outside the folder"),
+                    i18n::t("Allow integrating AppImages from any directory"),
                     self.settings.manage_outside_folder,
                     Toggle::ManageOutside,
                 ),
                 Self::setting_row(
-                    "Apagar arquivo ao remover",
-                    "Remove também o .AppImage do disco",
+                    i18n::t("Delete file on remove"),
+                    i18n::t("Also remove the .AppImage from disk"),
                     self.settings.delete_file_on_remove,
                     Toggle::DeleteOnRemove,
                 ),
@@ -921,23 +1053,23 @@ impl App {
         );
 
         let atualizacoes = Self::section(
-            "ATUALIZAÇÕES",
+            i18n::t("UPDATES"),
             vec![
                 Self::setting_row(
-                    "Verificar ao abrir",
-                    "Consulta o GitHub quando o Lever inicia",
+                    i18n::t("Check on start"),
+                    i18n::t("Query GitHub when Lever starts"),
                     self.settings.check_updates_on_start,
                     Toggle::CheckOnStart,
                 ),
                 Self::setting_row(
-                    "Notificar atualizações",
-                    "Aviso diário pelo timer do sistema",
+                    i18n::t("Notify updates"),
+                    i18n::t("Daily notice from the system timer"),
                     self.settings.notify_updates,
                     Toggle::Notify,
                 ),
                 Self::setting_row(
-                    "Detectar fonte automaticamente",
-                    "Procura o repositório no GitHub ao integrar um AppImage",
+                    i18n::t("Detect source automatically"),
+                    i18n::t("Find the GitHub repository when integrating an AppImage"),
                     self.settings.auto_detect_source,
                     Toggle::AutoDetect,
                 ),
@@ -977,11 +1109,29 @@ impl App {
             }),
             iced::keyboard::listen().filter_map(|event| match event {
                 iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    key,
+                    modifiers,
                     ..
-                } => Some(Msg::Esc),
+                } => {
+                    use iced::keyboard::key::Named;
+                    match key {
+                        iced::keyboard::Key::Named(Named::Escape) => Some(Msg::Esc),
+                        iced::keyboard::Key::Named(Named::F1) => Some(Msg::ToggleHelp),
+                        iced::keyboard::Key::Named(Named::ArrowDown) => Some(Msg::MoveSel(1)),
+                        iced::keyboard::Key::Named(Named::ArrowUp) => Some(Msg::MoveSel(-1)),
+                        iced::keyboard::Key::Named(Named::Enter) => Some(Msg::OpenSelected),
+                        iced::keyboard::Key::Character(c) if modifiers.control() => match c.as_ref() {
+                            "q" | "Q" => Some(Msg::Quit),
+                            "o" | "O" => Some(Msg::AddFile),
+                            "?" => Some(Msg::ToggleHelp),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
                 _ => None,
             }),
+            env_watch(),
         ])
     }
 }

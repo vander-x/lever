@@ -8,4 +8,4 @@ Icon=lever
 Terminal=false
 Categories=Utility;System;
 Keywords=appimage;app;update;desktop;
-StartupWMClass=lever-gui
+StartupWMClass=lever

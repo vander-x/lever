@@ -13,7 +13,8 @@ An AppImage is a single file, but a desktop wants more: an entry in the launcher
 - **Integrate** — reads the `.desktop` and icon out of the SquashFS image, writes a sanitized entry, and keeps the file in `~/AppImages` (configurable).
 - **Update** — reads the AppImage's own `X-AppImage-UpdateInformation`; when the field is missing, it finds the GitHub repository by name and confirms it publishes a Linux AppImage.
 - **Verify** — every download must be an ELF, match the server's length, and match the SHA-1 published in the release's `.zsync` before it replaces the previous binary.
-- **Get out of the way** — one window, one settings page, and a `lever` CLI for scripts.
+- **Follow the desktop** — palette, corner radius and text size come from Omarchy and update live; the interface follows the system language (English source, `pt-BR` included).
+- **Get out of the way** — one window, one settings page, a `F1` shortcut sheet, and a `lever` CLI for scripts.
 
 ## Install
 
@@ -50,6 +51,8 @@ lever remove <id>                          # undo the integration
 
 ![Settings](assets/screenshot-settings.png)
 
+![Keyboard shortcuts](assets/screenshot-help.png)
+
 ## Updates and trust
 
 - All network access is HTTPS to `github.com`.
@@ -59,7 +62,7 @@ lever remove <id>                          # undo the integration
 
 ## Status
 
-Early but usable: 24 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
+Early but usable: 25 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
 
 ## License
 

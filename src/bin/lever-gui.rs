@@ -30,6 +30,13 @@ fn main() -> iced::Result {
         .title("Lever")
         .subscription(App::subscription)
         .theme(theme)
-        .window_size((880.0, 620.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(880.0, 620.0),
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "lever".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .run()
 }
