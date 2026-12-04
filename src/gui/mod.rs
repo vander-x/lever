@@ -126,6 +126,10 @@ pub struct App {
     toast: Option<String>,
     mode: Mode,
     confirm: Option<String>,
+    expanded: Option<String>,
+    error: Option<String>,
+    opt_sig: Option<String>,
+    opt_prev: Option<String>,
     progress_id: Option<String>,
     progress_label: Option<String>,
     source_edit: Option<String>,
@@ -155,6 +159,10 @@ impl App {
                 Mode::List
             },
             confirm: None,
+            expanded: None,
+            error: None,
+            opt_sig: None,
+            opt_prev: None,
             progress_id: None,
             progress_label: None,
             source_edit: std::env::var("LEVER_START_SOURCE").ok(),
@@ -195,6 +203,11 @@ pub enum Msg {
     Dropped(PathBuf),
     /// Pedido de integração vindo de outra instância (handler do .AppImage).
     RequestOpen(PathBuf),
+    ToggleRow(String),
+    DetectSource(String),
+    DetectedSource(String, Option<String>),
+    CopyError,
+    DismissError,
     AddFile,
     Picked(Option<PathBuf>),
     Remove(String),
@@ -296,6 +309,69 @@ pub fn load_items() -> Vec<Item> {
             }
         })
         .collect()
+}
+
+fn last_check_path() -> std::path::PathBuf {
+    crate::install::home().join(".cache/lever/last-check")
+}
+
+fn stamp_last_check() {
+    let p = last_check_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(p, now.to_string());
+}
+
+fn last_check_label() -> Option<String> {
+    let then: u64 = std::fs::read_to_string(last_check_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let d = now.saturating_sub(then);
+    let human = if d < 60 {
+        i18n::t("just now")
+    } else if d < 3600 {
+        format!("{} min", d / 60)
+    } else {
+        format!("{} h", d / 3600)
+    };
+    Some(i18n::tf("checked {} ago", &[&human]))
+}
+
+/// Copia o erro para a área de transferência (Wayland primeiro, X11 depois).
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let candidates: [(&str, &[&str]); 2] = [
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+    ];
+    for (cmd, args) in candidates {
+        let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+        return;
+    }
 }
 
 fn update_summary(updated: &[(String, String, String)], errors: &[String]) -> String {
@@ -442,6 +518,7 @@ impl App {
                 )
             }
             Msg::Remove(id) => {
+                self.expanded = None;
                 if self.confirm.as_deref() == Some(id.as_str()) {
                     self.update(Msg::ConfirmRemove(id))
                 } else {
@@ -476,6 +553,7 @@ impl App {
                     |m| m,
                 )
             }
+            Msg::UpdateAll if self.busy.is_some() => Task::none(),
             Msg::UpdateAll => {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("checking and updating…").into());
@@ -521,12 +599,26 @@ impl App {
                 self.loaded = true;
                 self.progress_id = None;
                 self.progress_label = None;
+                let previous: Vec<(String, Option<String>)> = self
+                    .items
+                    .iter()
+                    .map(|i| (i.id.clone(), i.new_version.clone()))
+                    .collect();
                 self.items = load_items();
+                // o reload não pode apagar os updates que ainda estavam pendentes
+                for (id, nv) in previous {
+                    if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+                        if item.new_version.is_none() {
+                            item.new_version = nv;
+                        }
+                    }
+                }
                 self.toast = Some(update_summary(&updated, &errors));
                 // sem toast_task: o resultado do "Atualizar tudo" fica na barra
                 // até a próxima ação, em vez de sumir em 4 s
                 Task::none()
             }
+            Msg::CheckAll if self.busy.is_some() => Task::none(),
             Msg::CheckAll => {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("querying updates…").into());
@@ -557,6 +649,7 @@ impl App {
                         item.new_version = ver.clone();
                     }
                 }
+                stamp_last_check();
                 // não recarrega os itens aqui: isso apagaria os new_version marcados
                 self.busy = None;
                 self.loaded = true;
@@ -572,6 +665,7 @@ impl App {
                 toast_task()
             }
             Msg::SourceEdit(id) => {
+                self.expanded = None;
                 let rec = crate::list()
                     .ok()
                     .and_then(|l| l.into_iter().find(|a| a.id == id));
@@ -604,6 +698,11 @@ impl App {
                 };
                 self.source_repo = repo;
                 self.source_pattern = pattern;
+                self.opt_sig = rec.as_ref().and_then(|a| a.signature.clone());
+                self.opt_prev = rec
+                    .as_ref()
+                    .and_then(|a| a.previous_version.clone())
+                    .filter(|v| !v.is_empty());
                 self.source_edit = Some(id);
                 Task::none()
             }
@@ -718,6 +817,37 @@ impl App {
                     |m| m,
                 )
             }
+            Msg::ToggleRow(id) => {
+                self.expanded = if self.expanded.as_deref() == Some(id.as_str()) {
+                    None
+                } else {
+                    Some(id)
+                };
+                Task::none()
+            }
+            Msg::DetectSource(id) => {
+                self.busy = Some(id.clone());
+                self.toast = Some(i18n::t("searching for a source…").into());
+                Task::perform(
+                    async move {
+                        match crate::autodetect_one(&id) {
+                            Ok(found) => Msg::DetectedSource(id, found),
+                            Err(e) => Msg::Fail(format!("{e:#}")),
+                        }
+                    },
+                    |m| m,
+                )
+            }
+            Msg::DetectedSource(id, Some(repo)) => {
+                self.busy = None;
+                let task = self.update(Msg::SourceEdit(id));
+                self.toast = Some(i18n::tf("source detected: {}", &[&repo]));
+                task
+            }
+            Msg::DetectedSource(_, None) => {
+                self.busy = None;
+                self.say(i18n::t("no GitHub source found"))
+            }
             Msg::RequestOpen(path) => {
                 self.pending = Some(path);
                 Task::none()
@@ -769,7 +899,22 @@ impl App {
                 Task::none()
             }
             Msg::Toast(t) => self.say(t),
-            Msg::Fail(e) => self.say(i18n::tf("error: {}", &[&e])),
+            Msg::Fail(e) => {
+                self.busy = None;
+                self.error = Some(e);
+                Task::none()
+            }
+            Msg::DismissError => {
+                self.error = None;
+                Task::none()
+            }
+            Msg::CopyError => {
+                if let Some(e) = self.error.clone() {
+                    copy_to_clipboard(&e);
+                    self.toast = Some(i18n::t("error copied"));
+                }
+                Task::none()
+            }
             Msg::ClearToast => {
                 self.toast = None;
                 Task::none()
@@ -835,6 +980,14 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
+        let body = self.view_body();
+        match &self.error {
+            Some(e) => column![body, self.error_bar(e)].into(),
+            None => body,
+        }
+    }
+
+    fn view_body(&self) -> Element<'_, Msg> {
         if self.pending.is_some() {
             return self.view_pending();
         }
@@ -848,6 +1001,29 @@ impl App {
             Mode::Settings => self.view_settings(),
             Mode::List => self.view_list(),
         }
+    }
+
+    fn error_bar<'a>(&self, e: &'a str) -> Element<'a, Msg> {
+        let p = ui::pal();
+        container(
+            row![
+                tx(e).size(ui::px(12.0)).color(p.danger).width(Length::Fill),
+                button(tx(i18n::t("Copy")).size(ui::px(12.0)))
+                    .on_press(Msg::CopyError)
+                    .padding([5, 10])
+                    .style(ui::ghost),
+                button(tx("×").size(ui::px(14.0)))
+                    .on_press(Msg::DismissError)
+                    .padding([4, 10])
+                    .style(ui::ghost),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 16])
+        .width(Length::Fill)
+        .style(ui::toast)
+        .into()
     }
 
     fn view_source(&self) -> Element<'_, Msg> {
@@ -897,6 +1073,12 @@ impl App {
                     .padding([8, 12])
                     .size(ui::px(13.0))
                     .style(ui::input),
+                row![
+                    button(tx(i18n::t("Detect source automatically")).size(ui::px(12.0)))
+                        .on_press(Msg::DetectSource(id.clone()))
+                        .padding([6, 10])
+                        .style(ui::ghost),
+                ],
                 Space::new().height(4),
                 tx(i18n::t("File pattern (optional, accepts *)")).size(ui::px(13.0)).color(p.text_dim),
                 text_input(pattern_hint.as_str(), &self.source_pattern)
@@ -913,10 +1095,7 @@ impl App {
 
         let args_hint = i18n::t("e.g. --no-sandbox --enable-features=WaylandWindowDecorations");
         let env_hint = i18n::t("e.g. MANGOHUD=1");
-        let sig = crate::list()
-            .ok()
-            .and_then(|l| l.into_iter().find(|a| a.id == id))
-            .and_then(|a| a.signature);
+        let sig = self.opt_sig.clone();
         let sig_label = match sig.as_deref() {
             Some("sha256-ok") | Some("pgp-ok") => i18n::t("Signature verified"),
             Some("mismatch") => i18n::t("Signature mismatch"),
@@ -924,10 +1103,7 @@ impl App {
             _ => i18n::t("No embedded signature"),
         };
         let sig_color = if sig.as_deref() == Some("mismatch") { p.danger } else { p.text_dim };
-        let prev = crate::list()
-            .ok()
-            .and_then(|l| l.into_iter().find(|a| a.id == id))
-            .and_then(|a| a.previous_version);
+        let prev = self.opt_prev.clone();
         let mut launch_row = row![
             button(tx(i18n::t("Save")).size(ui::px(13.0)))
                 .on_press(Msg::SaveOptions)
@@ -1023,6 +1199,11 @@ impl App {
             ),
         };
 
+        let subtitle = match last_check_label() {
+            Some(ago) => format!("{subtitle} · {ago}"),
+            None => subtitle,
+        };
+
         let logo: Element<'_, Msg> = self.logo(30.0);
 
         let title = column![
@@ -1085,46 +1266,55 @@ impl App {
             }
         }
 
-        actions = actions
-            .push(
-                button(tx(i18n::t("Open")).size(ui::px(12.0)))
-                    .on_press(Msg::Launch(format!("{}/{}", item.folder, item.file)))
-                    .padding([6, 10])
-                    .style(ui::ghost),
-            )
-            .push(
-                button(tx(i18n::t("Folder")).size(ui::px(12.0)))
-                    .on_press(Msg::OpenFolder(item.folder.clone()))
-                    .padding([6, 10])
-                    .style(ui::ghost),
-            )
-            .push(
-                button(tx(i18n::t("Options")).size(ui::px(12.0)))
-                    .on_press(Msg::SourceEdit(item.id.clone()))
-                    .padding([6, 10])
-                    .style(ui::ghost),
-            );
+        actions = actions.push(
+            button(tx(i18n::t("Open")).size(ui::px(12.0)))
+                .on_press(Msg::Launch(format!("{}/{}", item.folder, item.file)))
+                .padding([6, 10])
+                .style(ui::ghost),
+        );
 
-        if self.confirm.as_deref() == Some(item.id.as_str()) {
+        if self.expanded.as_deref() == Some(item.id.as_str()) {
             actions = actions
                 .push(
-                    button(tx(i18n::t("Confirm")).size(ui::px(12.0)))
-                        .on_press(Msg::ConfirmRemove(item.id.clone()))
+                    button(tx(i18n::t("Folder")).size(ui::px(12.0)))
+                        .on_press(Msg::OpenFolder(item.folder.clone()))
                         .padding([6, 10])
-                        .style(ui::danger),
+                        .style(ui::ghost),
                 )
                 .push(
-                    button(tx(i18n::t("Cancel")).size(ui::px(12.0)))
-                        .on_press(Msg::CancelConfirm)
+                    button(tx(i18n::t("Options")).size(ui::px(12.0)))
+                        .on_press(Msg::SourceEdit(item.id.clone()))
                         .padding([6, 10])
                         .style(ui::ghost),
                 );
+            if self.confirm.as_deref() == Some(item.id.as_str()) {
+                actions = actions
+                    .push(
+                        button(tx(i18n::t("Confirm")).size(ui::px(12.0)))
+                            .on_press(Msg::ConfirmRemove(item.id.clone()))
+                            .padding([6, 10])
+                            .style(ui::danger),
+                    )
+                    .push(
+                        button(tx(i18n::t("Cancel")).size(ui::px(12.0)))
+                            .on_press(Msg::CancelConfirm)
+                            .padding([6, 10])
+                            .style(ui::ghost),
+                    );
+            } else {
+                actions = actions.push(
+                    button(tx(i18n::t("Remove")).size(ui::px(12.0)))
+                        .on_press_maybe((!busy).then(|| Msg::Remove(item.id.clone())))
+                        .padding([6, 10])
+                        .style(ui::danger),
+                );
+            }
         } else {
             actions = actions.push(
-                button(tx(i18n::t("Remove")).size(ui::px(12.0)))
-                    .on_press_maybe((!busy).then(|| Msg::Remove(item.id.clone())))
-                    .padding([6, 10])
-                    .style(ui::danger),
+                button(tx("⋯").size(ui::px(15.0)))
+                    .on_press(Msg::ToggleRow(item.id.clone()))
+                    .padding([4, 10])
+                    .style(ui::ghost),
             );
         }
 
@@ -1150,7 +1340,11 @@ impl App {
         let filter = self.filter.to_lowercase();
         self.items
             .iter()
-            .filter(|i| filter.is_empty() || i.name.to_lowercase().contains(&filter))
+            .filter(|i| {
+                filter.is_empty()
+                    || i.name.to_lowercase().contains(&filter)
+                    || i.file.to_lowercase().contains(&filter)
+            })
             .collect()
     }
 
@@ -1612,6 +1806,16 @@ mod tests {
         assert!(s.contains("WordCraft") && s.contains("v0.20.0") && s.contains("v0.20.1"));
         assert!(!update_summary(&[], &[]).is_empty());
         assert!(update_summary(&[], &["X: falhou".to_string()]).contains("X: falhou"));
+    }
+
+    #[test]
+    fn menu_de_linha_e_barra_de_erro_renderizam() {
+        let mut app = App::default();
+        app.loaded = true;
+        app.expanded = Some("x".into());
+        let _ = app.view();
+        app.error = Some("falhou".into());
+        let _ = app.view();
     }
 
     #[test]

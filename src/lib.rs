@@ -218,7 +218,9 @@ pub fn import_existing() -> Result<usize> {
         if st.apps.iter().any(|a| a.appimage_path == exec) {
             continue;
         }
-        let de = desktop::parse(&id, &raw)?;
+        let Ok(de) = desktop::parse(&id, &raw) else {
+            continue;
+        };
         let icon_path = std::path::Path::new(&exec)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string());
@@ -312,6 +314,30 @@ pub fn autodetect(apply: bool) -> Result<Vec<(String, String)>> {
     Ok(found)
 }
 
+/// Detecta a fonte de update de um único app e guarda no estado.
+pub fn autodetect_one(id: &str) -> Result<Option<String>> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get(id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    if rec.update_info.is_some() {
+        return Ok(None);
+    }
+    let Some(src) = update::auto_detect(&rec.id, &rec.name)? else {
+        return Ok(None);
+    };
+    let info = format!(
+        "gh-releases-zsync|{}|{}|{}|{}",
+        src.owner, src.repo, src.tag, src.pattern
+    );
+    if let Some(r) = st.get_mut(id) {
+        r.update_info = Some(info);
+    }
+    st.save()?;
+    Ok(Some(format!("{}/{}", src.owner, src.repo)))
+}
+
 /// Remove registros duplicados que apontam para o mesmo AppImage.
 pub fn dedupe() -> Result<usize> {
     let mut st = state::State::load()?;
@@ -379,22 +405,31 @@ pub fn revert(id: &str) -> Result<()> {
     }
     let tmp = PathBuf::from(format!("{}.swap", rec.appimage_path));
     std::fs::rename(&current, &tmp)?;
-    std::fs::rename(&old, &current)?;
-    std::fs::rename(&tmp, &old)?;
+    if let Err(e) = std::fs::rename(&old, &current) {
+        // devolve o atual ao lugar em vez de deixar o app sem binário
+        let _ = std::fs::rename(&tmp, &current);
+        return Err(e).map_err(|e| anyhow::anyhow!("trocar para a versão anterior: {e}"));
+    }
+    if std::fs::rename(&tmp, &old).is_err() {
+        // mantém o binário atual ao lado, com outro nome, em vez de perdê-lo
+        let _ = std::fs::rename(&tmp, format!("{}.swap", rec.appimage_path));
+    }
     let cfg = settings::Settings::load();
-    if let Ok(fresh) = install::integrate(&current, &cfg) {
-        if let Some(r) = st.get_mut(id) {
+    let fresh = install::integrate(&current, &cfg).ok();
+    let version = rec.previous_version.clone().unwrap_or_else(|| "0".into());
+    if let Some(r) = st.get_mut(id) {
+        if let Some(fresh) = fresh {
             r.name = fresh.name;
             r.icon_path = fresh.icon_path;
             r.icon_name = fresh.icon_name;
             r.desktop_path = fresh.desktop_path;
             r.appimage_path = fresh.appimage_path;
-            r.version = rec.previous_version.clone().unwrap_or_else(|| "0".into());
-            r.previous_version = None;
-            let nv = desktop::norm_version(id, &r.version);
-            if !nv.is_empty() && nv != "0" {
-                let _ = install::set_version_key(Path::new(&r.desktop_path), &nv);
-            }
+        }
+        r.version = version.clone();
+        r.previous_version = None;
+        let nv = desktop::norm_version(id, &version);
+        if !nv.is_empty() && nv != "0" {
+            let _ = install::set_version_key(Path::new(&r.desktop_path), &nv);
         }
     }
     st.save()?;

@@ -2144,6 +2144,7 @@ dependencies = [
  "goblin",
  "iced",
  "image",
+ "memmap2",
  "rfd",
  "serde",
  "serde_json",

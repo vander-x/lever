@@ -11,6 +11,7 @@ anyhow = "1.0.105"
 backhand = { version = "0.25.5", default-features = false, features = ["gzip", "lz4", "zstd", "parallel", "error-strings", "xz"] }
 clap = { version = "4.6.10", features = ["derive"] }
 goblin = "0.10"
+memmap2 = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "crisp", "x11", "wayland", "thread-pool", "linux-theme-detection", "svg", "image", "fira-sans"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }

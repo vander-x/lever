@@ -9,8 +9,11 @@ const SECTION: &str = ".sha256_sig";
 /// Resultado: "sha256-ok", "pgp-ok", "unverified" ou "mismatch".
 /// `None` quando o AppImage não tem assinatura.
 pub fn inspect(path: &Path) -> Option<String> {
-    let data = std::fs::read(path).ok()?;
-    let elf = Elf::parse(&data).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    // mapa em vez de Vec: um AppImage de 1 GB não vira 1 GB de heap
+    let data = unsafe { memmap2::Mmap::map(&file).ok()? };
+    let data: &[u8] = &data;
+    let elf = Elf::parse(data).ok()?;
     let sh = elf
         .section_headers
         .iter()
@@ -37,6 +40,7 @@ pub fn inspect(path: &Path) -> Option<String> {
     h.update(&data[..start]);
     h.update(vec![0u8; size]);
     h.update(&data[start + size..]);
+
     let digest: String = h
         .finalize()
         .iter()

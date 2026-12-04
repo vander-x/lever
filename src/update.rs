@@ -61,18 +61,6 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    assets: Vec<GhAsset>,
-}
-
 /// Compara versões ignorando prefixo `v` e caixa.
 pub fn versions_equal(a: &str, b: &str) -> bool {
     fn norm(v: &str) -> String {
@@ -131,8 +119,8 @@ pub fn latest_version(rec: &AppRecord) -> Result<String> {
         UpdateSource::Gh(src) => latest_tag(&src.owner, &src.repo),
         UpdateSource::Zsync(url) => {
             let meta = fetch_zsync(&url)?;
-            if let Ok(local) = fs::read(&rec.appimage_path) {
-                if sha1_hex(&local).eq_ignore_ascii_case(&meta.sha1) {
+            if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
+                if got.eq_ignore_ascii_case(&meta.sha1) {
                     return Ok(rec.version.clone());
                 }
             }
@@ -247,11 +235,20 @@ fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
 
 fn install_new(rec: &AppRecord, tmp: &str) -> Result<()> {
     let old = format!("{}.old", rec.appimage_path);
-    if std::path::Path::new(&rec.appimage_path).exists() {
-        let _ = fs::rename(&rec.appimage_path, &old);
+    let had = std::path::Path::new(&rec.appimage_path).exists();
+    if had {
+        // se o rename falhar aqui, nada foi tocado ainda
+        fs::rename(&rec.appimage_path, &old)
+            .with_context(|| format!("guardar versão anterior em {old}"))?;
     }
     fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))?;
-    fs::rename(tmp, &rec.appimage_path)?;
+    if let Err(e) = fs::rename(tmp, &rec.appimage_path) {
+        // devolve o binário antigo: nunca deixar o app sem arquivo
+        if had {
+            let _ = fs::rename(&old, &rec.appimage_path);
+        }
+        return Err(e).with_context(|| format!("instalar {}", rec.appimage_path));
+    }
     Ok(())
 }
 
@@ -302,10 +299,14 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    let bytes = fs::read(&tmp)?;
-
-    if let Err(e) = verify_download(&bytes, &src.owner, &src.repo, &tag, asset, &assets)
-    {
+    if let Err(e) = verify_download(
+        std::path::Path::new(&tmp),
+        &src.owner,
+        &src.repo,
+        &tag,
+        asset,
+        &assets,
+    ) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -319,8 +320,8 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
 
 fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
     let meta = fetch_zsync(url)?;
-    if let Ok(local) = fs::read(&rec.appimage_path) {
-        if sha1_hex(&local).eq_ignore_ascii_case(&meta.sha1) {
+    if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
+        if got.eq_ignore_ascii_case(&meta.sha1) {
             return Ok(None);
         }
     }
@@ -329,12 +330,11 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    let bytes = fs::read(&tmp)?;
-    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+    if !is_elf(std::path::Path::new(&tmp)) {
         let _ = fs::remove_file(&tmp);
         bail!("download não é um AppImage (assinatura ELF ausente)");
     }
-    let got = sha1_hex(&bytes);
+    let got = sha1_file(std::path::Path::new(&tmp))?;
     if !got.eq_ignore_ascii_case(&meta.sha1) {
         let _ = fs::remove_file(&tmp);
         bail!("SHA-1 não confere (esperado {}, obtido {got})", meta.sha1);
@@ -353,6 +353,32 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
 }
 
 /// SHA-1 em hex (zsync usa SHA-1 no cabeçalho).
+/// SHA-1 lido em blocos: não carrega o AppImage inteiro na memória.
+fn sha1_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    use sha1::{Digest, Sha1};
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha1::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn is_elf(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map(|_| &magic == b"\x7fELF")
+        .unwrap_or(false)
+}
+
 fn sha1_hex(bytes: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -377,14 +403,14 @@ fn zsync_sha1(z: &[u8]) -> Option<String> {
 /// Confere que o download é um AppImage (ELF), não veio truncado e,
 /// quando a release publica `.zsync`, que o SHA-1 bate.
 fn verify_download(
-    bytes: &[u8],
+    path: &std::path::Path,
     owner: &str,
     repo: &str,
     tag: &str,
     asset: &str,
     assets: &[String],
 ) -> Result<()> {
-    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+    if !is_elf(path) {
         bail!("download não é um AppImage (assinatura ELF ausente)");
     }
     let zsync = format!("{asset}.zsync");
@@ -398,7 +424,7 @@ fn verify_download(
             .with_context(|| format!("baixar {url}"))?;
         let z = res.body_mut().read_to_vec()?;
         let want = zsync_sha1(&z).context(".zsync sem SHA-1 no cabeçalho")?;
-        let got = sha1_hex(bytes);
+        let got = sha1_file(path)?;
         if !got.eq_ignore_ascii_case(&want) {
             bail!("SHA-1 do download não confere (esperado {want}, obtido {got})");
         }
@@ -653,7 +679,10 @@ mod tests {
 
     #[test]
     fn rejeita_download_que_nao_e_elf() {
-        let err = verify_download(b"<html>erro</html>", "o", "r", "v1", "a", &[]).unwrap_err();
+        let f = std::env::temp_dir().join("lever-verify-test.bin");
+        std::fs::write(&f, b"<html>erro</html>").unwrap();
+        let err = verify_download(&f, "o", "r", "v1", "a", &[]).unwrap_err();
+        let _ = std::fs::remove_file(&f);
         assert!(err.to_string().contains("ELF"), "{err}");
     }
 }

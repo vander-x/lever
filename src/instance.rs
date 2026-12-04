@@ -41,7 +41,14 @@ pub fn take_request() -> Option<PathBuf> {
     let p = open_path();
     let raw = std::fs::read(&p).ok()?;
     let _ = std::fs::remove_file(&p);
-    let text = String::from_utf8(raw).ok()?;
-    let path = PathBuf::from(text.trim_end_matches(['\n', '\r']));
-    (!path.as_os_str().is_empty()).then_some(path)
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = raw;
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    // caminhos no Linux não precisam ser UTF-8
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
