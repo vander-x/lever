@@ -5,6 +5,7 @@ pub mod gui;
 pub mod i18n;
 pub mod desktop;
 pub mod install;
+pub mod instance;
 pub mod settings;
 pub mod signature;
 pub mod state;

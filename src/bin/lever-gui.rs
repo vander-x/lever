@@ -5,13 +5,38 @@ fn theme(_state: &App) -> iced::Theme {
 }
 
 fn main() -> iced::Result {
+    let mut open: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--open" {
-            if let Some(path) = args.next() {
-                unsafe { std::env::set_var("LEVER_OPEN", path) };
+        match arg.as_str() {
+            "--open" => {
+                if let Some(path) = args.next() {
+                    open = Some(path);
+                }
             }
+            "--version" | "-V" => {
+                println!("lever-gui {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!("lever-gui {}", env!("CARGO_PKG_VERSION"));
+                println!();
+                println!("Usage: lever-gui [--open <AppImage>]");
+                println!();
+                println!("  --open <file>  integrate this AppImage (asks first)");
+                println!("  --version      print the version");
+                println!("  --help         print this help");
+                println!();
+                println!("No arguments opens the window.");
+                println!();
+                println!("Keys: F1 help · arrows select · Enter open · Ctrl+O add · Ctrl+Q quit");
+                return Ok(());
+            }
+            _ => {}
         }
+    }
+    if let Some(path) = open.as_deref() {
+        unsafe { std::env::set_var("LEVER_OPEN", path) };
     }
 
     // No Wayland o wgpu tenta GLES e trava antes de mapear a janela; com Vulkan
@@ -34,6 +59,14 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+
+    // Uma janela só. Um segundo pedido de abertura é entregue à instância viva.
+    let Some(_instance) = lever_core::instance::claim() else {
+        if let Some(path) = open.as_deref() {
+            lever_core::instance::request_open(std::path::Path::new(path));
+        }
+        return Ok(());
+    };
 
     iced::application(App::boot, App::update, App::view)
         .title("Lever")

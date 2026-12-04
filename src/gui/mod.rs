@@ -77,13 +77,38 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
     if let Some(h) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return Some(Icon::Png(h));
     }
-    let thumb = ::image::open(path).ok()?.thumbnail(72, 72).to_rgba8();
-    let (w, h) = thumb.dimensions();
-    let handle = image::Handle::from_rgba(w, h, thumb.into_raw());
+    let handle = thumbnail_handle(path, mtime)?;
     if let Ok(mut c) = cache.lock() {
         c.insert(key, handle.clone());
     }
     Some(Icon::Png(handle))
+}
+
+/// Ícone 72px, vindo do cache em disco quando ele é mais novo que a origem.
+fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle> {
+    use std::hash::{Hash, Hasher};
+    let dir = crate::install::home().join(".cache/lever/icons");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    let file = dir.join(format!("{:016x}.png", hasher.finish()));
+    let cached_mtime = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if cached_mtime >= mtime {
+        if let Ok(img) = ::image::open(&file) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            return Some(image::Handle::from_rgba(w, h, rgba.into_raw()));
+        }
+    }
+    let thumb = ::image::open(path).ok()?.thumbnail(72, 72).to_rgba8();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = thumb.save(&file);
+    let (w, h) = thumb.dimensions();
+    Some(image::Handle::from_rgba(w, h, thumb.into_raw()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +185,8 @@ pub enum Msg {
     Reload,
     Filter(String),
     Dropped(PathBuf),
+    /// Pedido de integração vindo de outra instância (handler do .AppImage).
+    RequestOpen(PathBuf),
     AddFile,
     Picked(Option<PathBuf>),
     Remove(String),
@@ -279,6 +306,12 @@ fn env_watch() -> Subscription<Msg> {
             let mut last = (ui::theme_stamp(), i18n::lang());
             loop {
                 std::thread::sleep(Duration::from_secs(1));
+                if let Some(path) = crate::instance::take_request() {
+                    let _ = tx.try_send(Msg::RequestOpen(path));
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
                 let now = (ui::theme_stamp(), i18n::lang());
                 if now != last {
                     last = now;
@@ -585,6 +618,10 @@ impl App {
                     },
                     |m| m,
                 )
+            }
+            Msg::RequestOpen(path) => {
+                self.pending = Some(path);
+                Task::none()
             }
             Msg::CancelOpen => {
                 self.pending = None;
