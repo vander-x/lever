@@ -130,6 +130,7 @@ pub struct App {
     error: Option<String>,
     opt_sig: Option<String>,
     opt_prev: Option<String>,
+    updated: std::collections::HashSet<String>,
     progress_id: Option<String>,
     progress_label: Option<String>,
     source_edit: Option<String>,
@@ -163,6 +164,7 @@ impl App {
             error: None,
             opt_sig: None,
             opt_prev: None,
+            updated: std::collections::HashSet::new(),
             progress_id: None,
             progress_label: None,
             source_edit: std::env::var("LEVER_START_SOURCE").ok(),
@@ -222,8 +224,13 @@ pub enum Msg {
         name: String,
     },
     UpdateSummary {
-        updated: Vec<(String, String, String)>,
+        updated: Vec<(String, String, String, String)>,
+        checked: usize,
         errors: Vec<String>,
+    },
+    Updated {
+        id: String,
+        version: String,
     },
     CheckAll,
     Checked(Vec<(String, Option<String>)>),
@@ -374,21 +381,29 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
-fn update_summary(updated: &[(String, String, String)], errors: &[String]) -> String {
+fn update_summary(
+    updated: &[(String, String, String, String)],
+    checked: usize,
+    errors: &[String],
+) -> String {
     let mut parts = Vec::new();
     if !errors.is_empty() {
         parts.push(i18n::tf("error: {}", &[&errors.join(" · ")]));
     }
     if updated.is_empty() {
-        if errors.is_empty() {
-            parts.push(i18n::t("everything is already up to date"));
-        }
+        parts.push(i18n::tf(
+            "nothing updated ({} checked)",
+            &[&checked.to_string()],
+        ));
     } else {
         let list: Vec<String> = updated
             .iter()
-            .map(|(name, from, to)| format!("{name} {from} → {to}"))
+            .map(|(_, name, from, to)| format!("{name} {from} → {to}"))
             .collect();
-        parts.push(i18n::tf("updated: {}", &[&list.join(" · ")]));
+        parts.push(i18n::tf(
+            "{} updated: {}",
+            &[&updated.len().to_string(), &list.join(" · ")],
+        ));
     }
     parts.join(" — ")
 }
@@ -545,7 +560,10 @@ impl App {
                 Task::perform(
                     async move {
                         match crate::update(&id) {
-                            Ok(Some(v)) => Msg::Toast(i18n::tf("{} updated to {}", &[&id, &v])),
+                            Ok(Some(v)) => Msg::Updated {
+                                id: id.clone(),
+                                version: v,
+                            },
                             Ok(None) => Msg::Toast(i18n::tf("{} is already up to date", &[&id])),
                             Err(e) => Msg::Fail(format!("{id}: {e:#}")),
                         }
@@ -567,6 +585,7 @@ impl App {
                     let total = apps.len();
                     let mut updated = Vec::new();
                     let mut errors = Vec::new();
+                    let checked = total;
                     for (i, a) in apps.into_iter().enumerate() {
                         let _ = tx.try_send(Msg::UpdateProgress {
                             id: a.id.clone(),
@@ -575,12 +594,18 @@ impl App {
                             name: a.name.clone(),
                         });
                         match crate::update(&a.id) {
-                            Ok(Some(v)) => updated.push((a.name, a.version, v)),
+                            Ok(Some(v)) => {
+                                updated.push((a.id, a.name, a.version, v));
+                            }
                             Ok(None) => {}
                             Err(e) => errors.push(format!("{}: {e:#}", a.name)),
                         }
                     }
-                    let _ = tx.try_send(Msg::UpdateSummary { updated, errors });
+                    let _ = tx.try_send(Msg::UpdateSummary {
+                        updated,
+                        checked,
+                        errors,
+                    });
                 });
                 Task::stream(rx)
             }
@@ -594,7 +619,14 @@ impl App {
                 self.progress_label = Some(label);
                 Task::none()
             }
-            Msg::UpdateSummary { updated, errors } => {
+            Msg::UpdateSummary {
+                updated,
+                checked,
+                errors,
+            } => {
+                for (id, _, _, _) in &updated {
+                    self.updated.insert(id.clone());
+                }
                 self.busy = None;
                 self.loaded = true;
                 self.progress_id = None;
@@ -605,15 +637,22 @@ impl App {
                     .map(|i| (i.id.clone(), i.new_version.clone()))
                     .collect();
                 self.items = load_items();
-                // o reload não pode apagar os updates que ainda estavam pendentes
+                // o reload não pode apagar os updates que ainda estavam pendentes,
+                // mas o app que acabou de ser atualizado perde o badge
+                let done: Vec<&String> = updated.iter().map(|(id, ..)| id).collect();
                 for (id, nv) in previous {
+                    if done.contains(&&id) {
+                        continue;
+                    }
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-                        if item.new_version.is_none() {
+                        if item.new_version.is_none()
+                            && nv.as_deref() != Some(item.version.as_str())
+                        {
                             item.new_version = nv;
                         }
                     }
                 }
-                self.toast = Some(update_summary(&updated, &errors));
+                self.toast = Some(update_summary(&updated, checked, &errors));
                 // sem toast_task: o resultado do "Atualizar tudo" fica na barra
                 // até a próxima ação, em vez de sumir em 4 s
                 Task::none()
@@ -656,11 +695,11 @@ impl App {
                 self.toast = Some(if list.is_empty() {
                     i18n::t("no app has an update source — use \"Source\"").into()
                 } else if n == 0 {
-                    i18n::t("everything is up to date").into()
+                    i18n::t("checked: nothing to update").into()
                 } else if n == 1 {
-                    i18n::t("1 update available").into()
+                    i18n::t("checked: 1 update available").into()
                 } else {
-                    i18n::tf("{} updates available", &[&n.to_string()])
+                    i18n::tf("checked: {} updates available", &[&n.to_string()])
                 });
                 toast_task()
             }
@@ -896,6 +935,13 @@ impl App {
                     Toggle::AutoDetect => self.settings.auto_detect_source = value,
                 }
                 let _ = crate::save_settings(self.settings.clone());
+                Task::none()
+            }
+            Msg::Updated { id, version } => {
+                self.updated.insert(id.clone());
+                self.items = load_items();
+                self.loaded = true;
+                self.toast = Some(i18n::tf("{} updated to {}", &[&id, &version]));
                 Task::none()
             }
             Msg::Toast(t) => self.say(t),
@@ -1213,13 +1259,26 @@ impl App {
         .spacing(1);
 
         let search_hint = i18n::t("Search app…");
+        let top = row![
+            logo,
+            title,
+            Space::new().width(Length::Fill),
+            button(tx(i18n::t("Settings")).size(ui::px(13.0)))
+                .on_press(Msg::ShowSettings)
+                .padding([8, 12])
+                .style(ui::ghost),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+
+        // segunda linha: a barra de ações não disputa espaço com o título
         let actions = row![
             text_input(search_hint.as_str(), &self.filter)
-                    .font(BODY)
+                .font(BODY)
                 .on_input(Msg::Filter)
                 .padding([8, 12])
                 .size(ui::px(13.0))
-                .width(200)
+                .width(Length::Fill)
                 .style(ui::input),
             button(tx(i18n::t("Add")).size(ui::px(13.0)))
                 .on_press(Msg::AddFile)
@@ -1233,22 +1292,14 @@ impl App {
                 .on_press_maybe((!self.items.is_empty()).then_some(Msg::UpdateAll))
                 .padding([8, 12])
                 .style(ui::ghost),
-            button(tx(i18n::t("Settings")).size(ui::px(13.0)))
-                .on_press(Msg::ShowSettings)
-                .padding([8, 12])
-                .style(ui::ghost),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        container(
-            row![logo, title, Space::new().width(Length::Fill), actions]
-                .spacing(14)
-                .align_y(Alignment::Center),
-        )
-        .padding([14, 20])
-        .style(ui::header)
-        .into()
+        container(column![top, actions].spacing(10))
+            .padding([14, 20])
+            .style(ui::header)
+            .into()
     }
 
     fn row_actions(&self, item: &Item, busy: bool) -> Element<'_, Msg> {
@@ -1258,7 +1309,7 @@ impl App {
             if !busy {
                 let nv = nv.trim_start_matches(['v', 'V']);
                 actions = actions.push(
-                    button(tx(i18n::tf("Update to {}", &[nv])).size(ui::px(12.0)))
+                    button(tx(i18n::t("Update")).size(ui::px(12.0)))
                         .on_press(Msg::Update(item.id.clone()))
                         .padding([6, 10])
                         .style(ui::primary),
@@ -1458,9 +1509,20 @@ impl App {
 
             let version = clean_version(&item.version, &item.id);
 
-            let version_pill = container(tx(version).size(ui::px(11.0)).color(p.text_dim))
-                .padding([2, 7])
-                .style(ui::pill);
+            let version_pill = if let Some(nv) = &item.new_version {
+                let target = clean_version(nv, &item.id);
+                container(tx(format!("{version} → {target}")).size(ui::px(11.0)).color(p.accent))
+                    .padding([2, 7])
+                    .style(ui::pill_accent)
+            } else if self.updated.contains(&item.id) {
+                container(tx(format!("{version} ✓")).size(ui::px(11.0)).color(p.success))
+                    .padding([2, 7])
+                    .style(ui::pill_success)
+            } else {
+                container(tx(version).size(ui::px(11.0)).color(p.text_dim))
+                    .padding([2, 7])
+                    .style(ui::pill)
+            };
 
             list = list.push(
                 container(
@@ -1798,14 +1860,16 @@ mod tests {
     #[test]
     fn resumo_do_atualizar_tudo_mostra_o_que_mudou() {
         let updated = vec![(
+            "id".to_string(),
             "WordCraft".to_string(),
             "v0.20.0".to_string(),
             "v0.20.1".to_string(),
         )];
-        let s = update_summary(&updated, &[]);
+        let s = update_summary(&updated, 3, &[]);
         assert!(s.contains("WordCraft") && s.contains("v0.20.0") && s.contains("v0.20.1"));
-        assert!(!update_summary(&[], &[]).is_empty());
-        assert!(update_summary(&[], &["X: falhou".to_string()]).contains("X: falhou"));
+        let none = update_summary(&[], 3, &[]);
+        assert!(none.contains('3'), "{none}");
+        assert!(update_summary(&[], 3, &["X: falhou".to_string()]).contains("X: falhou"));
     }
 
     #[test]

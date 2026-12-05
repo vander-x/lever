@@ -487,6 +487,38 @@ pub fn pill(_t: &Theme) -> container::Style {
     }
 }
 
+/// Pill de "tem update": alvo em destaque.
+pub fn pill_accent(_t: &Theme) -> container::Style {
+    let p = pal();
+    container::Style {
+        background: Some(Background::Color(mix(p.accent, p.surface, 0.82))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius_small().into(),
+        },
+        text_color: Some(p.accent),
+        snap: false,
+        ..container::Style::default()
+    }
+}
+
+/// Pill de "acabou de atualizar".
+pub fn pill_success(_t: &Theme) -> container::Style {
+    let p = pal();
+    container::Style {
+        background: Some(Background::Color(mix(p.success, p.surface, 0.82))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius_small().into(),
+        },
+        text_color: Some(p.success),
+        snap: false,
+        ..container::Style::default()
+    }
+}
+
 // ---------- botões ----------
 
 pub fn primary(_t: &Theme, status: button::Status) -> button::Style {
