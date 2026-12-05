@@ -179,6 +179,21 @@ fn fetch_zsync(url: &str) -> Result<ZsyncMeta> {
 
 static PROGRESS: OnceLock<Mutex<HashMap<String, (u64, Option<u64>)>>> = OnceLock::new();
 
+/// Pedido de cancelamento do update/verificação em andamento.
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn reset_cancel() {
+    CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn cancel() {
+    CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn cancelled() -> bool {
+    CANCEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn progress_map() -> &'static Mutex<HashMap<String, (u64, Option<u64>)>> {
     PROGRESS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -214,6 +229,10 @@ fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
     let mut buf = [0u8; 64 * 1024];
     let mut read = 0u64;
     loop {
+        if cancelled() {
+            let _ = fs::remove_file(dest);
+            bail!("cancelado");
+        }
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;

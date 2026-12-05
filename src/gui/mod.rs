@@ -131,6 +131,7 @@ pub struct App {
     opt_sig: Option<String>,
     opt_prev: Option<String>,
     updated: std::collections::HashSet<String>,
+    last_size: (f32, f32),
     progress_id: Option<String>,
     progress_label: Option<String>,
     source_edit: Option<String>,
@@ -165,6 +166,7 @@ impl App {
             opt_sig: None,
             opt_prev: None,
             updated: std::collections::HashSet::new(),
+            last_size: saved_window_size(),
             progress_id: None,
             progress_label: None,
             source_edit: std::env::var("LEVER_START_SOURCE").ok(),
@@ -227,13 +229,21 @@ pub enum Msg {
         updated: Vec<(String, String, String, String)>,
         checked: usize,
         errors: Vec<String>,
+        cancelled: bool,
     },
     Updated {
         id: String,
         version: String,
     },
+    CancelWork,
+    CheckProgress {
+        done: usize,
+        total: usize,
+        name: String,
+    },
+    Resized(iced::Size),
     CheckAll,
-    Checked(Vec<(String, Option<String>)>),
+    Checked(Vec<(String, Option<String>)>, bool),
     OpenFolder(String),
     Launch(String),
     SourceEdit(String),
@@ -318,6 +328,30 @@ pub fn load_items() -> Vec<Item> {
         .collect()
 }
 
+fn window_size_path() -> std::path::PathBuf {
+    crate::install::home().join(".cache/lever/window")
+}
+
+/// Tamanho salvo da janela. O Wayland não deixa o app escolher a posição.
+pub fn saved_window_size() -> (f32, f32) {
+    std::fs::read_to_string(window_size_path())
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.trim().split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .filter(|(w, h): &(f32, f32)| *w >= 320.0 && *h >= 240.0)
+        .unwrap_or((880.0, 620.0))
+}
+
+fn save_window_size(w: f32, h: f32) {
+    let p = window_size_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, format!("{:.0}x{:.0}", w, h));
+}
+
 fn last_check_path() -> std::path::PathBuf {
     crate::install::home().join(".cache/lever/last-check")
 }
@@ -385,16 +419,28 @@ fn update_summary(
     updated: &[(String, String, String, String)],
     checked: usize,
     errors: &[String],
+    cancelled: bool,
 ) -> String {
     let mut parts = Vec::new();
+    if cancelled {
+        parts.push(i18n::tf("cancelled ({} checked)", &[&checked.to_string()]));
+    }
+    // "cancelado" não é erro para mostrar duas vezes
+    let errors: Vec<&String> = errors
+        .iter()
+        .filter(|e| !e.to_ascii_lowercase().contains("cancel"))
+        .collect();
     if !errors.is_empty() {
-        parts.push(i18n::tf("error: {}", &[&errors.join(" · ")]));
+        let list: Vec<&str> = errors.iter().map(|e| e.as_str()).collect();
+        parts.push(i18n::tf("error: {}", &[&list.join(" · ")]));
     }
     if updated.is_empty() {
-        parts.push(i18n::tf(
-            "nothing updated ({} checked)",
-            &[&checked.to_string()],
-        ));
+        if !cancelled {
+            parts.push(i18n::tf(
+                "nothing updated ({} checked)",
+                &[&checked.to_string()],
+            ));
+        }
     } else {
         let list: Vec<String> = updated
             .iter()
@@ -575,6 +621,7 @@ impl App {
             Msg::UpdateAll => {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("checking and updating…").into());
+                crate::update::reset_cancel();
                 let (mut tx, rx) = iced::futures::channel::mpsc::channel(64);
                 std::thread::spawn(move || {
                     let apps: Vec<_> = crate::list()
@@ -587,6 +634,9 @@ impl App {
                     let mut errors = Vec::new();
                     let checked = total;
                     for (i, a) in apps.into_iter().enumerate() {
+                        if crate::update::cancelled() {
+                            break;
+                        }
                         let _ = tx.try_send(Msg::UpdateProgress {
                             id: a.id.clone(),
                             done: i,
@@ -605,6 +655,7 @@ impl App {
                         updated,
                         checked,
                         errors,
+                        cancelled: crate::update::cancelled(),
                     });
                 });
                 Task::stream(rx)
@@ -623,6 +674,7 @@ impl App {
                 updated,
                 checked,
                 errors,
+                cancelled,
             } => {
                 for (id, _, _, _) in &updated {
                     self.updated.insert(id.clone());
@@ -652,7 +704,7 @@ impl App {
                         }
                     }
                 }
-                self.toast = Some(update_summary(&updated, checked, &errors));
+                self.toast = Some(update_summary(&updated, checked, &errors, cancelled));
                 // sem toast_task: o resultado do "Atualizar tudo" fica na barra
                 // até a próxima ação, em vez de sumir em 4 s
                 Task::none()
@@ -661,27 +713,59 @@ impl App {
             Msg::CheckAll => {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("querying updates…").into());
-                Task::perform(
-                    async move {
-                        let mut out = Vec::new();
-                        for a in crate::list().unwrap_or_default() {
-                            if a.update_info.is_none() {
-                                continue;
-                            }
-                            match crate::check(&a.id) {
-                                Ok((cur, latest)) if cur != latest => {
-                                    out.push((a.id.clone(), Some(latest)))
-                                }
-                                Ok(_) => out.push((a.id.clone(), None)),
-                                Err(_) => {}
-                            }
+                crate::update::reset_cancel();
+                let (mut tx, rx) = iced::futures::channel::mpsc::channel(64);
+                std::thread::spawn(move || {
+                    let apps: Vec<_> = crate::list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| a.update_info.is_some())
+                        .collect();
+                    let total = apps.len();
+                    let mut out = Vec::new();
+                    for (i, a) in apps.into_iter().enumerate() {
+                        if crate::update::cancelled() {
+                            break;
                         }
-                        Msg::Checked(out)
-                    },
-                    |m| m,
-                )
+                        let _ = tx.try_send(Msg::CheckProgress {
+                            done: i,
+                            total,
+                            name: a.name.clone(),
+                        });
+                        match crate::check(&a.id) {
+                            Ok((cur, latest)) if cur != latest => {
+                                out.push((a.id.clone(), Some(latest)))
+                            }
+                            Ok(_) => out.push((a.id.clone(), None)),
+                            Err(_) => {}
+                        }
+                    }
+                    let _ = tx.try_send(Msg::Checked(out, crate::update::cancelled()));
+                });
+                Task::stream(rx)
             }
-            Msg::Checked(list) => {
+            Msg::CheckProgress { done, total, name } => {
+                self.toast = Some(i18n::tf(
+                    "checking {}/{}: {}",
+                    &[&(done + 1).to_string(), &total.to_string(), &name],
+                ));
+                Task::none()
+            }
+            Msg::CancelWork => {
+                crate::update::cancel();
+                self.toast = Some(i18n::t("cancelling…").into());
+                Task::none()
+            }
+            Msg::Resized(size) => {
+                if (size.width - self.last_size.0).abs() >= 8.0
+                    || (size.height - self.last_size.1).abs() >= 8.0
+                {
+                    self.last_size = (size.width, size.height);
+                    save_window_size(size.width, size.height);
+                }
+                Task::none()
+            }
+            Msg::Checked(list, cancelled) => {
                 let n = list.iter().filter(|(_, v)| v.is_some()).count();
                 for (id, ver) in &list {
                     if let Some(item) = self.items.iter_mut().find(|i| &i.id == id) {
@@ -692,7 +776,9 @@ impl App {
                 // não recarrega os itens aqui: isso apagaria os new_version marcados
                 self.busy = None;
                 self.loaded = true;
-                self.toast = Some(if list.is_empty() {
+                self.toast = Some(if cancelled {
+                    i18n::t("check cancelled").into()
+                } else if list.is_empty() {
                     i18n::t("no app has an update source — use \"Source\"").into()
                 } else if n == 0 {
                     i18n::t("checked: nothing to update").into()
@@ -935,7 +1021,8 @@ impl App {
                     Toggle::AutoDetect => self.settings.auto_detect_source = value,
                 }
                 let _ = crate::save_settings(self.settings.clone());
-                Task::none()
+                self.toast = Some(i18n::t("settings saved").into());
+                toast_task()
             }
             Msg::Updated { id, version } => {
                 self.updated.insert(id.clone());
@@ -1058,7 +1145,7 @@ impl App {
                     .on_press(Msg::CopyError)
                     .padding([5, 10])
                     .style(ui::ghost),
-                button(tx("×").size(ui::px(14.0)))
+                button(tx(i18n::t("Close")).size(ui::px(12.0)))
                     .on_press(Msg::DismissError)
                     .padding([4, 10])
                     .style(ui::ghost),
@@ -1293,7 +1380,19 @@ impl App {
                 .padding([8, 12])
                 .style(ui::ghost),
         ]
-        .spacing(8)
+        .spacing(8);
+        let actions = if self.busy.is_some() {
+            actions.push(
+                button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
+                    .on_press(Msg::CancelWork)
+                    .padding([8, 12])
+                    .style(ui::danger),
+            )
+        } else {
+            actions
+        };
+        let actions = actions
+            .spacing(8)
         .align_y(Alignment::Center);
 
         container(column![top, actions].spacing(10))
@@ -1362,7 +1461,7 @@ impl App {
             }
         } else {
             actions = actions.push(
-                button(tx("⋯").size(ui::px(15.0)))
+                button(tx(i18n::t("More")).size(ui::px(12.0)))
                     .on_press(Msg::ToggleRow(item.id.clone()))
                     .padding([4, 10])
                     .style(ui::ghost),
@@ -1464,6 +1563,8 @@ impl App {
                 line("Enter", i18n::t("Open selected")),
                 line("Ctrl+O", i18n::t("Add AppImage")),
                 line("Ctrl+R", i18n::t("Check for updates")),
+                line("Ctrl+M", i18n::t("Row menu")),
+                line("Ctrl+E", i18n::t("Row options")),
                 line("Ctrl+U", i18n::t("Update all")),
                 line("F1 / Ctrl+?", i18n::t("This help")),
                 line("Ctrl+Q", i18n::t("Quit")),
@@ -1806,44 +1907,67 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        Subscription::batch([
+        // atalhos de linha agem sobre a seleção atual
+        let sel = self
+            .selected
+            .and_then(|i| self.visible().get(i).map(|it| (it.id.clone(), it.folder.clone())))
+            .unwrap_or_default();
+
+        let mut subs: Vec<Subscription<Msg>> = vec![
             iced::event::listen_with(|event, _status, _window| match event {
                 iced::Event::Window(iced::window::Event::FileDropped(path)) => {
                     Some(Msg::Dropped(path))
                 }
                 _ => None,
             }),
-            iced::keyboard::listen().filter_map(|event| match event {
-                iced::keyboard::Event::KeyPressed {
-                    key,
-                    modifiers,
-                    ..
-                } => {
-                    use iced::keyboard::key::Named;
-                    match key {
-                        iced::keyboard::Key::Named(Named::Escape) => Some(Msg::Esc),
-                        iced::keyboard::Key::Named(Named::F1) => Some(Msg::ToggleHelp),
-                        iced::keyboard::Key::Named(Named::ArrowDown) => Some(Msg::MoveSel(1)),
-                        iced::keyboard::Key::Named(Named::ArrowUp) => Some(Msg::MoveSel(-1)),
-                        iced::keyboard::Key::Named(Named::Enter) => Some(Msg::OpenSelected),
-                        iced::keyboard::Key::Character(c) if modifiers.control() => match c.as_ref() {
-                            "q" | "Q" => Some(Msg::Quit),
-                            "o" | "O" => Some(Msg::AddFile),
-                            "u" | "U" => Some(Msg::UpdateAll),
-                            "r" | "R" => Some(Msg::CheckAll),
-                            "?" => Some(Msg::ToggleHelp),
+            iced::keyboard::listen()
+                .with((sel, self.busy.is_some()))
+                .filter_map(|((sel, busy), event)| {
+                let (id, folder) = sel;
+                match event {
+                    iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                        use iced::keyboard::key::Named;
+                        match key {
+                            iced::keyboard::Key::Named(Named::Escape) => {
+                                if busy {
+                                    Some(Msg::CancelWork)
+                                } else {
+                                    Some(Msg::Esc)
+                                }
+                            }
+                            iced::keyboard::Key::Named(Named::F1) => Some(Msg::ToggleHelp),
+                            iced::keyboard::Key::Named(Named::ArrowDown) => Some(Msg::MoveSel(1)),
+                            iced::keyboard::Key::Named(Named::ArrowUp) => Some(Msg::MoveSel(-1)),
+                            iced::keyboard::Key::Named(Named::Enter) => Some(Msg::OpenSelected),
+                            iced::keyboard::Key::Character(c) if modifiers.control() => {
+                                match c.as_ref() {
+                                    "q" | "Q" => Some(Msg::Quit),
+                                    "o" | "O" => Some(Msg::AddFile),
+                                    "u" | "U" => Some(Msg::UpdateAll),
+                                    "r" | "R" => Some(Msg::CheckAll),
+                                    "m" | "M" if !id.is_empty() => Some(Msg::ToggleRow(id)),
+                                    "e" | "E" if !id.is_empty() => Some(Msg::SourceEdit(id)),
+                                    "f" | "F" if !folder.is_empty() => {
+                                        Some(Msg::OpenFolder(folder))
+                                    }
+                                    "?" => Some(Msg::ToggleHelp),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
-                        },
-                        _ => None,
+                        }
                     }
+                    _ => None,
                 }
-                _ => None,
             }),
-            tick_watch(),
+            iced::window::resize_events().map(|(_, size)| Msg::Resized(size)),
             env_watch(),
-        ])
-    }
-}
+        ];
+        if self.busy.is_some() {
+            subs.push(tick_watch());
+        }
+        Subscription::batch(subs)
+    }}
 
 #[cfg(test)]
 mod tests {
@@ -1865,11 +1989,12 @@ mod tests {
             "v0.20.0".to_string(),
             "v0.20.1".to_string(),
         )];
-        let s = update_summary(&updated, 3, &[]);
+        let s = update_summary(&updated, 3, &[], false);
         assert!(s.contains("WordCraft") && s.contains("v0.20.0") && s.contains("v0.20.1"));
-        let none = update_summary(&[], 3, &[]);
+        let none = update_summary(&[], 3, &[], false);
         assert!(none.contains('3'), "{none}");
-        assert!(update_summary(&[], 3, &["X: falhou".to_string()]).contains("X: falhou"));
+        assert!(update_summary(&[], 3, &["X: falhou".to_string()], false).contains("X: falhou"));
+        assert!(update_summary(&[], 3, &[], true).contains("3"));
     }
 
     #[test]

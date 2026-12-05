@@ -73,7 +73,10 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(theme)
         .window(iced::window::Settings {
-            size: iced::Size::new(880.0, 620.0),
+            size: {
+                let (w, h) = lever_core::gui::saved_window_size();
+                iced::Size::new(w, h)
+            },
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: "lever".into(),
                 ..Default::default()
