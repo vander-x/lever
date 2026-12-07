@@ -342,6 +342,15 @@ pub fn refresh_caches() {
 mod tests {
     use super::safe_icon_name;
 
+    // The double-click path: the desktop entry must claim both AppImage MIME
+    // types and hand the file to the GUI, or nothing opens it.
+    #[test]
+    fn handler_abre_appimage_por_duplo_clique() {
+        let handler = include_str!("../assets/lever-handler.desktop");
+        assert!(handler.contains("MimeType=application/vnd.appimage;application/x-appimage;"));
+        assert!(handler.contains("Exec=lever-gui --open %f"));
+    }
+
     #[test]
     fn nome_de_icone_nao_escapa_da_pasta() {
         assert_eq!(safe_icon_name("../../evil", "id"), "evil");
