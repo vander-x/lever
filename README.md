@@ -65,7 +65,7 @@ lever remove <id>                          # undo the integration
 
 ## Status
 
-Early but usable: 28 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
+Early but usable: 32 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed.
 
 ## License
 

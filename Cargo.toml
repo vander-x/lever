@@ -1,6 +1,6 @@
 [package]
 name = "lever-core"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Integra AppImages ao desktop e mantém as atualizações"
 license = "MIT"
