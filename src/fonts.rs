@@ -17,13 +17,25 @@ pub fn prepare() {
         return;
     }
 
-    let (kept, skipped) = split(system_dirs());
-    if skipped.is_empty() {
+    let home = crate::install::home();
+    let cache = home.join(".cache/lever");
+    let _ = std::fs::create_dir_all(&cache);
+    let conf = cache.join("fonts.conf");
+    let stamp_file = cache.join("fonts.stamp");
+    let now = fingerprint();
+    if std::fs::read_to_string(&stamp_file).ok().as_deref() == Some(now.as_str()) {
+        if conf.is_file() {
+            unsafe { std::env::set_var("FONTCONFIG_FILE", conf) };
+        }
         return;
     }
 
-    let home = crate::install::home();
-    let cache = home.join(".cache/lever");
+    let (kept, skipped) = split(system_dirs());
+    if skipped.is_empty() {
+        let _ = std::fs::write(&stamp_file, &now);
+        return;
+    }
+
     let extras = cache.join("fonts");
     let _ = std::fs::create_dir_all(&extras);
 
@@ -53,11 +65,44 @@ pub fn prepare() {
         cache.join("fontconfig").display()
     ));
 
-    let conf = cache.join("fonts.conf");
     if std::fs::write(&conf, xml).is_ok() {
         // Seguro: feito antes de qualquer thread do iced.
-        unsafe { std::env::set_var("FONTCONFIG_FILE", conf) };
+        unsafe { std::env::set_var("FONTCONFIG_FILE", &conf) };
+        let _ = std::fs::write(&stamp_file, now);
     }
+}
+
+/// Nomes + mtime das pastas de fontes: muda quando alguém instala/remove fonte.
+fn fingerprint() -> String {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(String, u128)> = Vec::new();
+    let home = crate::install::home();
+    for base in [
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+        home.join(".local/share/fonts"),
+        home.join(".fonts"),
+    ] {
+        let Ok(read) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            entries.push((name, mtime));
+        }
+    }
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    cjk_locale().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 fn split(dirs: Vec<(PathBuf, u64)>) -> (Vec<(PathBuf, u64)>, Vec<(PathBuf, u64)>) {

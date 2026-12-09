@@ -136,12 +136,15 @@ fn pt(key: &str) -> Option<&'static str> {
         }
         "Remove" => "Remover",
         "Remove {}?" => "Remover {}?",
-        "The .AppImage file will also be deleted from disk." => {
-            "O .AppImage também será apagado do disco."
+        "The launcher entry (.desktop), the icon and Lever's record are removed." => {
+            "O atalho (.desktop), o ícone e o registro do Lever são removidos."
         }
-        "The launcher entry and Lever's record are removed; the file stays." => {
-            "O atalho e o registro do Lever saem; o arquivo permanece."
+        "The AppImage and its .old backup are deleted from disk." => {
+            "O AppImage e o backup .old são apagados do disco."
         }
+        "The AppImage stays on disk." => "O AppImage permanece no disco.",
+        "Also delete all app data" => "Apagar também todos os dados do app",
+        "No app data found." => "Nenhum dado do app encontrado.",
         "Confirm" => "Confirmar",
         "Cancel" => "Cancelar",
         "Update" => "Atualizar",

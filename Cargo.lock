@@ -1380,7 +1380,6 @@ dependencies = [
  "byteorder-lite",
  "moxcms",
  "num-traits",
- "png",
 ]
 
 [[package]]
@@ -1529,8 +1528,8 @@ dependencies = [
  "clap",
  "goblin",
  "iced",
- "image",
  "memmap2",
+ "png",
  "rfd",
  "ring",
  "serde",

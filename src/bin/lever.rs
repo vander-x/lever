@@ -88,7 +88,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Remove { id } => {
-            lever_core::remove(&id)?;
+            lever_core::remove(&id, false)?;
             println!("removed: {id}");
         }
         Cmd::Update { id } => match lever_core::update(&id)? {

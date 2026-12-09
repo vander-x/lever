@@ -3,6 +3,7 @@
 pub mod appimage;
 pub mod gui;
 pub mod i18n;
+pub mod data;
 pub mod desktop;
 pub mod fonts;
 pub mod install;
@@ -67,12 +68,16 @@ pub fn integrate(path: &Path) -> Result<AppRecord> {
     Ok(rec)
 }
 
-/// Remove a integração de um app pelo id.
-pub fn remove(id: &str) -> Result<()> {
+/// Remove a integração de um app pelo id. `purge` apaga também o AppImage, o
+/// `.old` e os dados que o app deixou nas pastas XDG.
+pub fn remove(id: &str, purge: bool) -> Result<()> {
     let mut st = state::State::load()?;
     let cfg = settings::Settings::load();
     if let Some(rec) = st.get(id).cloned() {
-        install::unintegrate(&rec, cfg.delete_file_on_remove)?;
+        install::unintegrate(&rec, cfg.delete_file_on_remove || purge)?;
+        if purge {
+            data::purge(&rec);
+        }
     }
     st.remove(id);
     st.save()?;
@@ -180,6 +185,49 @@ pub fn save_settings(s: settings::Settings) -> Result<()> {
 }
 
 /// Importa integrações já existentes (ex.: feitas pelo Gear Lever) para o estado do Lever.
+/// Importa integrações antigas só quando a pasta de `.desktop` mudou.
+///
+/// O scan lê todos os `.desktop` atrás de `Exec=` apontando para um AppImage.
+/// A impressão digital usa só nomes, tamanhos e mtime (readdir), então um boot
+/// sem mudanças não abre arquivo nenhum.
+pub fn import_existing_if_changed() -> Result<usize> {
+    let dir = install::desktop_dir();
+    let stamp = install::home().join(".cache/lever/import.stamp");
+    let now = dir_fingerprint(&dir);
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(now.as_str()) {
+        return Ok(0);
+    }
+    let added = import_existing()?;
+    if let Some(parent) = stamp.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&stamp, now);
+    Ok(added)
+}
+
+fn dir_fingerprint(dir: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(String, u128, u64)> = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let meta = entry.metadata().ok();
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let len = meta.map(|m| m.len()).unwrap_or(0);
+            entries.push((name, mtime, len));
+        }
+    }
+    entries.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 pub fn import_existing() -> Result<usize> {
     let mut st = state::State::load()?;
     let mut added = 0usize;
@@ -435,4 +483,19 @@ pub fn revert(id: &str) -> Result<()> {
     }
     st.save()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn impressao_digital_muda_com_a_pasta() {
+        let dir = std::env::temp_dir().join(format!("lever-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = super::dir_fingerprint(&dir);
+        std::fs::write(dir.join("x.desktop"), b"[Desktop Entry]").unwrap();
+        let after = super::dir_fingerprint(&dir);
+        assert_ne!(before, after);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

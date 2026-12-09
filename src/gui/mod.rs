@@ -83,13 +83,13 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
     Some(Icon::Png(handle))
 }
 
-/// Ícone 72px, vindo do cache em disco quando ele é mais novo que a origem.
+/// Ícone 72px, em RGBA cru no cache (sem decodificar PNG a cada abertura).
 fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle> {
     use std::hash::{Hash, Hasher};
     let dir = crate::install::home().join(".cache/lever/icons");
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
-    let file = dir.join(format!("{:016x}.png", hasher.finish()));
+    let file = dir.join(format!("{:016x}.rgba", hasher.finish()));
     let cached_mtime = std::fs::metadata(&file)
         .and_then(|m| m.modified())
         .ok()
@@ -97,17 +97,112 @@ fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle>
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if cached_mtime >= mtime {
-        if let Ok(img) = ::image::open(&file) {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            return Some(image::Handle::from_rgba(w, h, rgba.into_raw()));
+        if let Some((w, h, rgba)) = read_thumb(&file) {
+            return Some(image::Handle::from_rgba(w, h, rgba));
         }
     }
-    let thumb = ::image::open(path).ok()?.thumbnail(72, 72).to_rgba8();
+    let (w, h, rgba) = decode_png(path)?;
+    let (w, h, rgba) = thumb_rgba(w, h, &rgba, 72);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = thumb.save(&file);
-    let (w, h) = thumb.dimensions();
-    Some(image::Handle::from_rgba(w, h, thumb.into_raw()))
+    let _ = write_thumb(&file, w, h, &rgba);
+    Some(image::Handle::from_rgba(w, h, rgba))
+}
+
+/// Decodifica um PNG para RGBA8. Paleta, transparência e 16 bits viram RGBA.
+fn decode_png(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 0xff])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 0xff]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+/// Reduz para caber em `max`, preservando a proporção. Média de caixa com alfa
+/// pré-multiplicado, para a borda não escurecer.
+fn thumb_rgba(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
+    if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+        return (0, 0, Vec::new());
+    }
+    let (tw, th) = if w <= max && h <= max {
+        (w, h)
+    } else if w >= h {
+        (max, (h * max / w).max(1))
+    } else {
+        ((w * max / h).max(1), max)
+    };
+    if (tw, th) == (w, h) {
+        return (w, h, rgba.to_vec());
+    }
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    for ty in 0..th {
+        let y0 = ty * h / th;
+        let y1 = ((ty + 1) * h / th).max(y0 + 1);
+        for tx in 0..tw {
+            let x0 = tx * w / tw;
+            let x1 = ((tx + 1) * w / tw).max(x0 + 1);
+            let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    let alpha = rgba[i + 3] as u64;
+                    r += rgba[i] as u64 * alpha;
+                    g += rgba[i + 1] as u64 * alpha;
+                    b += rgba[i + 2] as u64 * alpha;
+                    a += alpha;
+                    n += 1;
+                }
+            }
+            let o = ((ty * tw + tx) * 4) as usize;
+            if a > 0 {
+                out[o] = (r / a) as u8;
+                out[o + 1] = (g / a) as u8;
+                out[o + 2] = (b / a) as u8;
+            }
+            out[o + 3] = if n > 0 { (a / n) as u8 } else { 0 };
+        }
+    }
+    (tw, th, out)
+}
+
+const THUMB_MAGIC: &[u8; 4] = b"LVR1";
+
+fn write_thumb(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Option<()> {
+    let mut buf = Vec::with_capacity(8 + rgba.len());
+    buf.extend_from_slice(THUMB_MAGIC);
+    buf.extend_from_slice(&(w as u16).to_le_bytes());
+    buf.extend_from_slice(&(h as u16).to_le_bytes());
+    buf.extend_from_slice(rgba);
+    std::fs::write(path, buf).ok()
+}
+
+fn read_thumb(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() < 8 || &raw[..4] != THUMB_MAGIC {
+        return None;
+    }
+    let w = u16::from_le_bytes([raw[4], raw[5]]) as u32;
+    let h = u16::from_le_bytes([raw[6], raw[7]]) as u32;
+    let body = &raw[8..];
+    if body.len() != (w * h * 4) as usize {
+        return None;
+    }
+    Some((w, h, body.to_vec()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +220,8 @@ pub struct App {
     toast: Option<String>,
     mode: Mode,
     confirm: Option<String>,
+    confirm_purge: bool,
+    confirm_paths: Vec<PathBuf>,
     expanded: Option<String>,
     error: Option<String>,
     opt_sig: Option<String>,
@@ -166,6 +263,14 @@ fn focus_window() -> Task<Msg> {
     iced::window::latest().and_then(iced::window::gain_focus)
 }
 
+fn short_path(path: &std::path::Path) -> String {
+    let home = crate::install::home();
+    match path.strip_prefix(&home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 impl App {
     /// Estado vazio: a janela pode aparecer antes de ler o estado e os ícones.
     fn base() -> Self {
@@ -182,6 +287,8 @@ impl App {
                 Mode::List
             },
             confirm: None,
+            confirm_purge: false,
+            confirm_paths: Vec::new(),
             expanded: None,
             error: None,
             opt_sig: None,
@@ -244,6 +351,7 @@ pub enum Msg {
     Remove(String),
     ConfirmRemove(String),
     CancelConfirm,
+    TogglePurge(bool),
     Update(String),
     UpdateAll,
     UpdateProgress {
@@ -586,7 +694,7 @@ impl App {
         let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
         std::thread::spawn(move || {
             let _ = tx.try_send(Msg::Loaded(load_items()));
-            let imported = crate::import_existing().unwrap_or(0);
+            let imported = crate::import_existing_if_changed().unwrap_or(0);
             let _ = tx.try_send(Msg::Imported(imported));
         });
         (app, Task::stream(rx))
@@ -665,19 +773,34 @@ impl App {
             Msg::Remove(id) => {
                 // A confirmação é um diálogo sobre a lista; fechar a linha aqui
                 // escondia o Confirmar/Cancelar e exigia clicar em Mais de novo.
+                self.confirm_purge = false;
+                self.confirm_paths = crate::list()
+                    .ok()
+                    .and_then(|apps| apps.into_iter().find(|a| a.id == id))
+                    .map(|rec| crate::data::preview(&rec))
+                    .unwrap_or_default();
                 self.confirm = Some(id);
+                Task::none()
+            }
+            Msg::TogglePurge(value) => {
+                self.confirm_purge = value;
                 Task::none()
             }
             Msg::CancelConfirm => {
                 self.confirm = None;
+                self.confirm_purge = false;
+                self.confirm_paths.clear();
                 Task::none()
             }
             Msg::ConfirmRemove(id) => {
+                let purge = self.confirm_purge;
                 self.confirm = None;
+                self.confirm_purge = false;
+                self.confirm_paths.clear();
                 self.expanded = None;
                 Task::perform(
                     async move {
-                        match crate::remove(&id) {
+                        match crate::remove(&id, purge) {
                             Ok(()) => Msg::Toast(i18n::tf("{} removed", &[&id])),
                             Err(e) => Msg::Fail(format!("{e:#}")),
                         }
@@ -1219,6 +1342,8 @@ impl App {
                     self.pending = None;
                 } else if self.confirm.is_some() {
                     self.confirm = None;
+                    self.confirm_purge = false;
+                    self.confirm_paths.clear();
                 } else if self.source_edit.is_some() {
                     self.source_edit = None;
                 } else if self.help {
@@ -1658,10 +1783,44 @@ impl App {
         let item = self.items.iter().find(|i| i.id == id);
         let name = item.map(|i| i.name.clone()).unwrap_or_else(|| id.clone());
         let file = item.map(|i| i.file.clone()).unwrap_or_default();
-        let consequence = if self.settings.delete_file_on_remove {
-            i18n::t("The .AppImage file will also be deleted from disk.")
+        let delete_file = self.settings.delete_file_on_remove || self.confirm_purge;
+        let consequence = if delete_file {
+            i18n::t("The AppImage and its .old backup are deleted from disk.")
         } else {
-            i18n::t("The launcher entry and Lever's record are removed; the file stays.")
+            i18n::t("The AppImage stays on disk.")
+        };
+
+        let mut shown: Vec<String> = self
+            .confirm_paths
+            .iter()
+            .take(4)
+            .map(|path| short_path(path))
+            .collect();
+        if self.confirm_paths.len() > 4 {
+            shown.push(format!("+{}", self.confirm_paths.len() - 4));
+        }
+        let data: Element<'_, Msg> = if self.confirm_paths.is_empty() {
+            tx(i18n::t("No app data found."))
+                .size(ui::px(11.0))
+                .color(p.text_dim)
+                .into()
+        } else {
+            row![
+                checkbox(self.confirm_purge)
+                    .size(ui::px(20.0))
+                    .style(ui::check)
+                    .on_toggle(Msg::TogglePurge),
+                column![
+                    tx(i18n::t("Also delete all app data"))
+                        .size(ui::px(12.0))
+                        .color(p.text),
+                    tx(shown.join(" · ")).size(ui::px(11.0)).color(p.text_dim),
+                ]
+                .spacing(2),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Start)
+            .into()
         };
 
         let card = container(
@@ -1672,8 +1831,15 @@ impl App {
                     .color(p.text),
                 tx(file).size(ui::px(12.0)).color(p.text_dim),
                 Space::new().height(6),
+                tx(i18n::t(
+                    "The launcher entry (.desktop), the icon and Lever's record are removed."
+                ))
+                .size(ui::px(12.0))
+                .color(p.text_dim),
                 tx(consequence).size(ui::px(12.0)).color(p.text_dim),
-                Space::new().height(6),
+                Space::new().height(8),
+                data,
+                Space::new().height(8),
                 row![
                     button(tx(i18n::t("Remove")).size(ui::px(13.0)))
                         .on_press(Msg::ConfirmRemove(id.clone()))
@@ -2266,5 +2432,48 @@ mod tests {
             file: format!("{id}.AppImage"),
             icon: None,
         }
+    }
+
+    #[test]
+    fn png_vira_rgba() {
+        let dir = std::env::temp_dir().join(format!("lever-png-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("x.png");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255, 0, 0, 255, 255])
+                .unwrap();
+        }
+        let (w, h, px) = super::decode_png(&path).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&px[..8], &[255, 0, 0, 255, 0, 0, 255, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumb_reduz_preservando_proporcao_e_cor() {
+        let (w, h, px) = super::thumb_rgba(4, 4, &vec![255u8; 4 * 4 * 4], 2);
+        assert_eq!((w, h), (2, 2));
+        assert!(px.chunks(4).all(|p| p == [255, 255, 255, 255]));
+        let (w, h, _) = super::thumb_rgba(8, 4, &vec![255u8; 8 * 4 * 4], 4);
+        assert_eq!((w, h), (4, 2));
+    }
+
+    #[test]
+    fn thumb_ida_e_volta_no_cache() {
+        let dir = std::env::temp_dir().join(format!("lever-thumb-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("x.rgba");
+        let data = vec![10u8, 20, 30, 255, 1, 2, 3, 128];
+        super::write_thumb(&path, 2, 1, &data).unwrap();
+        let (w, h, back) = super::read_thumb(&path).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(back, data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

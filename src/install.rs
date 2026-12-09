@@ -162,6 +162,7 @@ pub fn unintegrate(rec: &AppRecord, delete_file: bool) -> Result<()> {
     }
     if delete_file {
         let _ = fs::remove_file(&rec.appimage_path);
+        let _ = fs::remove_file(format!("{}.old", rec.appimage_path));
     }
     refresh_caches();
     Ok(())

@@ -12,7 +12,7 @@ backhand = { version = "0.25.5", default-features = false, features = ["gzip", "
 clap = { version = "4.6.10", features = ["derive"] }
 goblin = "0.10"
 memmap2 = "0.9"
-image = { version = "0.25", default-features = false, features = ["png"] }
+png = "0.18"
 iced = { version = "0.14.0", default-features = false, features = ["wgpu", "crisp", "wayland", "thread-pool", "image-without-codecs", "fira-sans"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
