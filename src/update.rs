@@ -398,6 +398,7 @@ fn is_elf(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn sha1_hex(bytes: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();

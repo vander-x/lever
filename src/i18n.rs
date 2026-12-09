@@ -94,6 +94,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "Search app…" => "Buscar app…",
         "Add" => "Adicionar",
         "Update all" => "Atualizar tudo",
+        "Update all ({})" => "Atualizar tudo ({})",
         "Settings" => "Ajustes",
         "Open" => "Abrir",
         "Folder" => "Pasta",
@@ -134,6 +135,13 @@ fn pt(key: &str) -> Option<&'static str> {
             "Dois cliques em um AppImage abrem o Lever para integrar"
         }
         "Remove" => "Remover",
+        "Remove {}?" => "Remover {}?",
+        "The .AppImage file will also be deleted from disk." => {
+            "O .AppImage também será apagado do disco."
+        }
+        "The launcher entry and Lever's record are removed; the file stays." => {
+            "O atalho e o registro do Lever saem; o arquivo permanece."
+        }
         "Confirm" => "Confirmar",
         "Cancel" => "Cancelar",
         "Update" => "Atualizar",
@@ -169,7 +177,6 @@ fn pt(key: &str) -> Option<&'static str> {
         "Query GitHub when Lever starts" => "Consulta o GitHub quando o Lever inicia",
         "Notify updates" => "Notificar atualizações",
         "Daily notice from the system timer" => "Aviso diário pelo timer do sistema",
-        "Detect source automatically" => "Detectar fonte automaticamente",
         "Find the GitHub repository when integrating an AppImage" => {
             "Procura o repositório no GitHub ao integrar um AppImage"
         }
@@ -189,7 +196,6 @@ fn pt(key: &str) -> Option<&'static str> {
         "checking and updating…" => "verificando e atualizando…",
         "updating {}/{}: {}" => "atualizando {}/{}: {}",
         "updated: {}" => "atualizado: {}",
-        "Update" => "Atualizar",
         "nothing updated ({} checked)" => "nada foi atualizado ({} verificados)",
         "checked: nothing to update" => "verificado: nada para atualizar",
         "checked: 1 update available" => "verificado: 1 atualização disponível",

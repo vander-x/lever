@@ -264,6 +264,8 @@ pub enum Msg {
     ShowList,
     Toggle(Toggle, bool),
     Toast(String),
+    /// Aviso que não mexeu na lista: mantém os updates pendentes da verificação.
+    Notice(String),
     Fail(String),
     ClearToast,
     Tick,
@@ -415,6 +417,11 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// Quantos apps a última verificação marcou para atualizar.
+fn updates_pending(items: &[Item]) -> usize {
+    items.iter().filter(|i| i.new_version.is_some()).count()
+}
+
 fn update_summary(
     updated: &[(String, String, String, String)],
     checked: usize,
@@ -455,13 +462,18 @@ fn update_summary(
 }
 
 fn toast_task() -> Task<Msg> {
+    toast_task_after(4200)
+}
+
+/// Some notices are long enough to need more than the default four seconds.
+fn toast_task_after(ms: u64) -> Task<Msg> {
     Task::perform(
-        async {
+        async move {
             // timer em thread própria: dormir dentro da future ocupava uma
             // thread do pool do iced por 4s a cada aviso
             let (tx, rx) = iced::futures::channel::oneshot::channel();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(4200));
+                std::thread::sleep(Duration::from_millis(ms));
                 let _ = tx.send(());
             });
             let _ = rx.await;
@@ -541,6 +553,14 @@ impl App {
         toast_task()
     }
 
+    /// Aviso que não mexeu na lista: recarregar aqui apagaria os `new_version`
+    /// que a verificação marcou, e o botão voltaria a "Verificar" sem motivo.
+    fn notice(&mut self, msg: String) -> Task<Msg> {
+        self.toast = Some(msg);
+        self.busy = None;
+        toast_task()
+    }
+
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Reload => {
@@ -579,27 +599,28 @@ impl App {
                 )
             }
             Msg::Remove(id) => {
-                self.expanded = None;
-                if self.confirm.as_deref() == Some(id.as_str()) {
-                    self.update(Msg::ConfirmRemove(id))
-                } else {
-                    self.confirm = Some(id);
-                    Task::none()
-                }
+                // A confirmação é um diálogo sobre a lista; fechar a linha aqui
+                // escondia o Confirmar/Cancelar e exigia clicar em Mais de novo.
+                self.confirm = Some(id);
+                Task::none()
             }
             Msg::CancelConfirm => {
                 self.confirm = None;
                 Task::none()
             }
-            Msg::ConfirmRemove(id) => Task::perform(
-                async move {
-                    match crate::remove(&id) {
-                        Ok(()) => Msg::Toast(i18n::tf("{} removed", &[&id])),
-                        Err(e) => Msg::Fail(format!("{e:#}")),
-                    }
-                },
-                |m| m,
-            ),
+            Msg::ConfirmRemove(id) => {
+                self.confirm = None;
+                self.expanded = None;
+                Task::perform(
+                    async move {
+                        match crate::remove(&id) {
+                            Ok(()) => Msg::Toast(i18n::tf("{} removed", &[&id])),
+                            Err(e) => Msg::Fail(format!("{e:#}")),
+                        }
+                    },
+                    |m| m,
+                )
+            }
             Msg::Update(id) => {
                 self.busy = Some(id.clone());
                 self.toast = Some(i18n::tf("updating {}…", &[&id]));
@@ -610,15 +631,37 @@ impl App {
                                 id: id.clone(),
                                 version: v,
                             },
-                            Ok(None) => Msg::Toast(i18n::tf("{} is already up to date", &[&id])),
-                            Err(e) => Msg::Fail(format!("{id}: {e:#}")),
+                            Ok(None) => Msg::Notice(i18n::tf("{} is already up to date", &[&id])),
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                // Cancelar não é falha: Esc/Cancelar no meio do
+                                // download não deve pintar a barra de erro.
+                                if msg.to_ascii_lowercase().contains("cancel") {
+                                    Msg::Notice(i18n::t("cancelled"))
+                                } else {
+                                    Msg::Fail(format!("{id}: {msg}"))
+                                }
+                            }
                         }
                     },
                     |m| m,
                 )
             }
-            Msg::UpdateAll if self.busy.is_some() => Task::none(),
+            Msg::UpdateAll
+                if self.busy.is_some() || self.confirm.is_some() || self.pending.is_some() =>
+            {
+                Task::none()
+            }
             Msg::UpdateAll => {
+                // "Atualizar tudo (N)" só atualiza os N que a verificação achou.
+                // Sem verificação pendente (Ctrl+U), cai no tudo de antes.
+                let pending: Vec<String> = self
+                    .items
+                    .iter()
+                    .filter(|i| i.new_version.is_some())
+                    .map(|i| i.id.clone())
+                    .collect();
+                let targeted = !pending.is_empty();
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("checking and updating…").into());
                 crate::update::reset_cancel();
@@ -628,6 +671,7 @@ impl App {
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|a| a.update_info.is_some())
+                        .filter(|a| !targeted || pending.contains(&a.id))
                         .collect();
                     let total = apps.len();
                     let mut updated = Vec::new();
@@ -705,11 +749,14 @@ impl App {
                     }
                 }
                 self.toast = Some(update_summary(&updated, checked, &errors, cancelled));
-                // sem toast_task: o resultado do "Atualizar tudo" fica na barra
-                // até a próxima ação, em vez de sumir em 4 s
+                // o resumo pode ter várias linhas: fica mais tempo que um aviso comum
+                toast_task_after(7000)
+            }
+            Msg::CheckAll
+                if self.busy.is_some() || self.confirm.is_some() || self.pending.is_some() =>
+            {
                 Task::none()
             }
-            Msg::CheckAll if self.busy.is_some() => Task::none(),
             Msg::CheckAll => {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("querying updates…").into());
@@ -967,11 +1014,11 @@ impl App {
                 self.busy = None;
                 let task = self.update(Msg::SourceEdit(id));
                 self.toast = Some(i18n::tf("source detected: {}", &[&repo]));
-                task
+                Task::batch([task, toast_task()])
             }
             Msg::DetectedSource(_, None) => {
                 self.busy = None;
-                self.say(i18n::t("no GitHub source found"))
+                self.notice(i18n::t("no GitHub source found"))
             }
             Msg::RequestOpen(path) => {
                 self.pending = Some(path);
@@ -1029,9 +1076,10 @@ impl App {
                 self.items = load_items();
                 self.loaded = true;
                 self.toast = Some(i18n::tf("{} updated to {}", &[&id, &version]));
-                Task::none()
+                toast_task()
             }
             Msg::Toast(t) => self.say(t),
+            Msg::Notice(t) => self.notice(t),
             Msg::Fail(e) => {
                 self.busy = None;
                 self.error = Some(e);
@@ -1046,7 +1094,7 @@ impl App {
                     copy_to_clipboard(&e);
                     self.toast = Some(i18n::t("error copied"));
                 }
-                Task::none()
+                toast_task()
             }
             Msg::ClearToast => {
                 self.toast = None;
@@ -1101,12 +1149,18 @@ impl App {
                 None => Task::none(),
             },
             Msg::Esc => {
-                if self.help {
+                // Fecha o que está por cima, na ordem em que aparece na tela.
+                if self.pending.is_some() {
+                    self.pending = None;
+                } else if self.confirm.is_some() {
+                    self.confirm = None;
+                } else if self.source_edit.is_some() {
+                    self.source_edit = None;
+                } else if self.help {
                     self.help = false;
                 } else if self.mode == Mode::Settings {
                     self.mode = Mode::List;
                 }
-                self.confirm = None;
                 Task::none()
             }
         }
@@ -1123,6 +1177,9 @@ impl App {
     fn view_body(&self) -> Element<'_, Msg> {
         if self.pending.is_some() {
             return self.view_pending();
+        }
+        if self.confirm.is_some() {
+            return self.view_confirm_remove();
         }
         if self.help {
             return self.view_help();
@@ -1359,7 +1416,10 @@ impl App {
         .align_y(Alignment::Center);
 
         // segunda linha: a barra de ações não disputa espaço com o título
-        let actions = row![
+        // Um botão só: verifica enquanto não se sabe de nada, atualiza quando a
+        // verificação achou o que atualizar. Os atalhos Ctrl+R/Ctrl+U seguem.
+        let pending = updates_pending(&self.items);
+        let mut actions = row![
             text_input(search_hint.as_str(), &self.filter)
                 .font(BODY)
                 .on_input(Msg::Filter)
@@ -1371,29 +1431,31 @@ impl App {
                 .on_press(Msg::AddFile)
                 .padding([8, 14])
                 .style(ui::primary),
-            button(tx(i18n::t("Check")).size(ui::px(13.0)))
-                .on_press_maybe((!self.items.is_empty()).then_some(Msg::CheckAll))
-                .padding([8, 12])
-                .style(ui::ghost),
-            button(tx(i18n::t("Update all")).size(ui::px(13.0)))
-                .on_press_maybe((!self.items.is_empty()).then_some(Msg::UpdateAll))
-                .padding([8, 12])
-                .style(ui::ghost),
         ]
         .spacing(8);
-        let actions = if self.busy.is_some() {
-            actions.push(
+        if self.busy.is_some() {
+            actions = actions.push(
                 button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
                     .on_press(Msg::CancelWork)
                     .padding([8, 12])
                     .style(ui::danger),
-            )
+            );
+        } else if pending > 0 {
+            actions = actions.push(
+                button(tx(i18n::tf("Update all ({})", &[&pending.to_string()])).size(ui::px(13.0)))
+                    .on_press(Msg::UpdateAll)
+                    .padding([8, 12])
+                    .style(ui::primary),
+            );
         } else {
-            actions
-        };
-        let actions = actions
-            .spacing(8)
-        .align_y(Alignment::Center);
+            actions = actions.push(
+                button(tx(i18n::t("Check")).size(ui::px(13.0)))
+                    .on_press_maybe((!self.items.is_empty()).then_some(Msg::CheckAll))
+                    .padding([8, 12])
+                    .style(ui::ghost),
+            );
+        }
+        let actions = actions.spacing(8).align_y(Alignment::Center);
 
         container(column![top, actions].spacing(10))
             .padding([14, 20])
@@ -1404,9 +1466,8 @@ impl App {
     fn row_actions(&self, item: &Item, busy: bool) -> Element<'_, Msg> {
         let mut actions = row![].spacing(4).align_y(Alignment::Center);
 
-        if let Some(nv) = &item.new_version {
+        if item.new_version.is_some() {
             if !busy {
-                let nv = nv.trim_start_matches(['v', 'V']);
                 actions = actions.push(
                     button(tx(i18n::t("Update")).size(ui::px(12.0)))
                         .on_press(Msg::Update(item.id.clone()))
@@ -1437,28 +1498,12 @@ impl App {
                         .padding([6, 10])
                         .style(ui::ghost),
                 );
-            if self.confirm.as_deref() == Some(item.id.as_str()) {
-                actions = actions
-                    .push(
-                        button(tx(i18n::t("Confirm")).size(ui::px(12.0)))
-                            .on_press(Msg::ConfirmRemove(item.id.clone()))
-                            .padding([6, 10])
-                            .style(ui::danger),
-                    )
-                    .push(
-                        button(tx(i18n::t("Cancel")).size(ui::px(12.0)))
-                            .on_press(Msg::CancelConfirm)
-                            .padding([6, 10])
-                            .style(ui::ghost),
-                    );
-            } else {
-                actions = actions.push(
-                    button(tx(i18n::t("Remove")).size(ui::px(12.0)))
-                        .on_press_maybe((!busy).then(|| Msg::Remove(item.id.clone())))
-                        .padding([6, 10])
-                        .style(ui::danger),
-                );
-            }
+            actions = actions.push(
+                button(tx(i18n::t("Remove")).size(ui::px(12.0)))
+                    .on_press_maybe((!busy).then(|| Msg::Remove(item.id.clone())))
+                    .padding([6, 10])
+                    .style(ui::danger),
+            );
         } else {
             actions = actions.push(
                 button(tx(i18n::t("More")).size(ui::px(12.0)))
@@ -1524,6 +1569,54 @@ impl App {
                         .style(ui::primary),
                     button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
                         .on_press(Msg::CancelOpen)
+                        .padding([9, 14])
+                        .style(ui::ghost),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6),
+        )
+        .padding(20)
+        .style(ui::card);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(ui::root)
+            .into()
+    }
+
+    fn view_confirm_remove(&self) -> Element<'_, Msg> {
+        let p = ui::pal();
+        let id = self.confirm.clone().unwrap_or_default();
+        let item = self.items.iter().find(|i| i.id == id);
+        let name = item.map(|i| i.name.clone()).unwrap_or_else(|| id.clone());
+        let file = item.map(|i| i.file.clone()).unwrap_or_default();
+        let consequence = if self.settings.delete_file_on_remove {
+            i18n::t("The .AppImage file will also be deleted from disk.")
+        } else {
+            i18n::t("The launcher entry and Lever's record are removed; the file stays.")
+        };
+
+        let card = container(
+            column![
+                tx(i18n::tf("Remove {}?", &[&name]))
+                    .size(ui::px(18.0))
+                    .font(SEMIBOLD)
+                    .color(p.text),
+                tx(file).size(ui::px(12.0)).color(p.text_dim),
+                Space::new().height(6),
+                tx(consequence).size(ui::px(12.0)).color(p.text_dim),
+                Space::new().height(6),
+                row![
+                    button(tx(i18n::t("Remove")).size(ui::px(13.0)))
+                        .on_press(Msg::ConfirmRemove(id.clone()))
+                        .padding([9, 16])
+                        .style(ui::danger),
+                    button(tx(i18n::t("Cancel")).size(ui::px(13.0)))
+                        .on_press(Msg::CancelConfirm)
                         .padding([9, 14])
                         .style(ui::ghost),
                 ]
@@ -2005,6 +2098,11 @@ mod tests {
         let _ = app.view();
         app.error = Some("falhou".into());
         let _ = app.view();
+        app.error = None;
+        app.confirm = Some("x".into());
+        let _ = app.view();
+        app.settings.delete_file_on_remove = true;
+        let _ = app.view();
     }
 
     #[test]
@@ -2042,9 +2140,58 @@ mod tests {
     #[test]
     fn remover_exige_confirmacao() {
         let mut app = App::default();
+        app.expanded = Some("x".into());
         let _ = app.update(Msg::Remove("x".into()));
         assert_eq!(app.confirm.as_deref(), Some("x"));
+        // fechar a linha escondia o diálogo e exigia clicar em Mais de novo
+        assert_eq!(app.expanded.as_deref(), Some("x"));
         let _ = app.update(Msg::CancelConfirm);
         assert!(app.confirm.is_none());
+        let _ = app.update(Msg::Remove("x".into()));
+        let _ = app.update(Msg::Esc);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn esc_fecha_o_dialogo_de_integracao() {
+        let mut app = App::default();
+        app.pending = Some(std::path::PathBuf::from("/tmp/x.AppImage"));
+        let _ = app.update(Msg::Esc);
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn so_conta_updates_encontrados() {
+        let items = vec![
+            fake_item("a", Some("2.0")),
+            fake_item("b", None),
+        ];
+        assert_eq!(updates_pending(&items), 1);
+        assert_eq!(updates_pending(&[]), 0);
+    }
+
+    #[test]
+    fn aviso_nao_perde_update_pendente() {
+        let mut app = App::default();
+        app.items = vec![fake_item("a", Some("2.0"))];
+        app.busy = Some("a".into());
+        let _ = app.update(Msg::Notice("cancelado".into()));
+        assert_eq!(app.toast.as_deref(), Some("cancelado"));
+        assert!(app.busy.is_none());
+        // recarregar a lista aqui apagaria o pendente e o botão voltaria a Verificar
+        assert_eq!(updates_pending(&app.items), 1);
+    }
+
+    fn fake_item(id: &str, new: Option<&str>) -> Item {
+        Item {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0".into(),
+            has_update: true,
+            new_version: new.map(str::to_string),
+            folder: "/tmp".into(),
+            file: format!("{id}.AppImage"),
+            icon: None,
+        }
     }
 }
