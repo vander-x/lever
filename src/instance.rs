@@ -28,6 +28,9 @@ fn socket_path() -> PathBuf {
 static LISTENER: OnceLock<UnixListener> = OnceLock::new();
 
 /// Mantém o lock enquanto a instância roda. `None` quando já existe outra.
+///
+/// Espera um pouco antes de desistir: quem fecha e reabre em seguida, ou um
+/// upgrade que reinicia o app, ainda encontra o processo antigo terminando.
 pub fn claim() -> Option<File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -35,8 +38,15 @@ pub fn claim() -> Option<File> {
         .write(true)
         .open(lock_path())
         .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+    for attempt in 0..40 {
+        if file.try_lock().is_ok() {
+            return Some(file);
+        }
+        if attempt < 39 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    None
 }
 
 /// Cria o socket que recebe os pedidos. Chamar depois de `claim()`.
