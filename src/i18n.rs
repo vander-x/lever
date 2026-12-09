@@ -147,6 +147,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "Update" => "Atualizar",
         "Update to {}" => "Atualizar para {}",
         "updating…" => "atualizando…",
+        "Loading…" => "Carregando…",
         "No AppImage integrated" => "Nenhum AppImage integrado",
         "Add an .AppImage file or drag it into this window." => {
             "Adicione um arquivo .AppImage ou arraste-o para esta janela."

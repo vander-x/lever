@@ -375,9 +375,8 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
 /// SHA-1 lido em blocos: não carrega o AppImage inteiro na memória.
 fn sha1_file(path: &std::path::Path) -> Result<String> {
     use std::io::Read;
-    use sha1::{Digest, Sha1};
     let mut f = fs::File::open(path)?;
-    let mut h = Sha1::new();
+    let mut h = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -386,7 +385,7 @@ fn sha1_file(path: &std::path::Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn is_elf(path: &std::path::Path) -> bool {
@@ -400,10 +399,8 @@ fn is_elf(path: &std::path::Path) -> bool {
 
 #[cfg(test)]
 fn sha1_hex(bytes: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    let mut h = Sha1::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    let h = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
+    h.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Extrai o `SHA-1: <40 hex>` do cabeçalho de um arquivo .zsync.

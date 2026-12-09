@@ -1,7 +1,6 @@
 //! Verificação da assinatura embutida em AppImages tipo 2 (seção `.sha256_sig`).
 
 use goblin::elf::Elf;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const SECTION: &str = ".sha256_sig";
@@ -36,13 +35,14 @@ pub fn inspect(path: &Path) -> Option<String> {
     }
 
     // O digest cobre o arquivo inteiro com a seção zerada.
-    let mut h = Sha256::new();
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     h.update(&data[..start]);
-    h.update(vec![0u8; size]);
+    h.update(&vec![0u8; size]);
     h.update(&data[start + size..]);
 
     let digest: String = h
-        .finalize()
+        .finish()
+        .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();

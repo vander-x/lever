@@ -145,6 +145,28 @@ pub struct App {
     pub settings: Settings,
 }
 
+/// Traz a janela para frente. No Wayland o cliente não se foca sozinho: no
+/// Omarchy o dispatch do Hyprland resolve, e `gain_focus` é o pedido educado
+/// para os outros compositores.
+fn focus_window() -> Task<Msg> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        std::thread::spawn(|| {
+            let script = r#"hl.dsp.focus({ window = "class:^(lever)$" })"#;
+            let ok = std::process::Command::new("hyprctl")
+                .args(["dispatch", script])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = std::process::Command::new("hyprctl")
+                    .args(["dispatch", "focuswindow", "class:^(lever)$"])
+                    .output();
+            }
+        });
+    }
+    iced::window::latest().and_then(iced::window::gain_focus)
+}
+
 impl App {
     /// Estado vazio: a janela pode aparecer antes de ler o estado e os ícones.
     fn base() -> Self {
@@ -203,10 +225,16 @@ pub enum Toggle {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Reload,
+    /// Lista pronta, lida fora da thread da UI.
+    Loaded(Vec<Item>),
+    /// Quantos AppImages o import de integrações existentes adicionou.
+    Imported(usize),
     Filter(String),
     Dropped(PathBuf),
     /// Pedido de integração vindo de outra instância (handler do .AppImage).
     RequestOpen(PathBuf),
+    /// Outra instância pediu para trazer a janela para frente.
+    FocusWindow,
     ToggleRow(String),
     DetectSource(String),
     DetectedSource(String, Option<String>),
@@ -505,12 +533,6 @@ fn env_watch() -> Subscription<Msg> {
             let mut last = (ui::theme_stamp(), i18n::lang());
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if let Some(path) = crate::instance::take_request() {
-                    let _ = tx.try_send(Msg::RequestOpen(path));
-                    if tx.is_closed() {
-                        break;
-                    }
-                }
                 let now = (ui::theme_stamp(), i18n::lang());
                 if now != last {
                     last = now;
@@ -525,6 +547,33 @@ fn env_watch() -> Subscription<Msg> {
     })
 }
 
+/// Pedidos de outras instâncias: abrir um AppImage ou trazer a janela para frente.
+fn socket_watch() -> Subscription<Msg> {
+    Subscription::run_with(1u8, |_| {
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        std::thread::spawn(move || {
+            if !crate::instance::listening() {
+                return;
+            }
+            loop {
+                let Some(request) = crate::instance::next_request() else {
+                    // conexão vazia ou erro passageiro: não deixa o laço quente
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                let msg = match request {
+                    crate::instance::Request::Open(path) => Msg::RequestOpen(path),
+                    crate::instance::Request::Focus => Msg::FocusWindow,
+                };
+                if tx.try_send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    })
+}
+
 impl App {
     /// Boot: adota integrações existentes e checa updates se configurado.
     pub fn boot() -> (App, Task<Msg>) {
@@ -532,16 +581,16 @@ impl App {
         if let Some(id) = app.source_edit.clone() {
             let _ = app.update(Msg::SourceEdit(id));
         }
-        // importação e leitura do estado rodam fora da thread da UI (pondo a
-        // janela na tela antes); a checagem inicial encadeia depois do Reload
-        let task = Task::perform(
-            async move {
-                let _ = crate::import_existing();
-                Msg::Reload
-            },
-            |m| m,
-        );
-        (app, task)
+        // A lista é lida fora da thread da UI, então a janela não congela
+        // enquanto os ícones são gerados. O import de integrações antigas roda
+        // depois e só força outra leitura se adicionou algo.
+        let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        std::thread::spawn(move || {
+            let _ = tx.try_send(Msg::Loaded(load_items()));
+            let imported = crate::import_existing().unwrap_or(0);
+            let _ = tx.try_send(Msg::Imported(imported));
+        });
+        (app, Task::stream(rx))
     }
 
     fn say(&mut self, msg: String) -> Task<Msg> {
@@ -568,6 +617,22 @@ impl App {
                 self.loaded = true;
                 if std::mem::take(&mut self.boot_check) {
                     return self.update(Msg::CheckAll);
+                }
+                Task::none()
+            }
+            Msg::Loaded(items) => {
+                self.items = items;
+                self.loaded = true;
+                if std::mem::take(&mut self.boot_check) {
+                    return self.update(Msg::CheckAll);
+                }
+                Task::none()
+            }
+            Msg::Imported(n) => {
+                if n > 0 {
+                    // Só acontece quando havia integrações antigas para adotar.
+                    self.items = load_items();
+                    self.loaded = true;
                 }
                 Task::none()
             }
@@ -1022,8 +1087,9 @@ impl App {
             }
             Msg::RequestOpen(path) => {
                 self.pending = Some(path);
-                Task::none()
+                focus_window()
             }
+            Msg::FocusWindow => focus_window(),
             Msg::CancelOpen => {
                 self.pending = None;
                 Task::none()
@@ -1742,10 +1808,19 @@ impl App {
         }
 
         let content: Element<'_, Msg> = if !self.loaded {
-            container(Space::new())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            container(
+                column![
+                    self.logo(48.0),
+                    tx(i18n::t("Loading…")).size(ui::px(13.0)).color(p.text_dim),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
         } else if self.items.is_empty() {
             let empty = column![
                 self.logo(64.0),
@@ -2055,6 +2130,7 @@ impl App {
             }),
             iced::window::resize_events().map(|(_, size)| Msg::Resized(size)),
             env_watch(),
+            socket_watch(),
         ];
         if self.busy.is_some() {
             subs.push(tick_watch());

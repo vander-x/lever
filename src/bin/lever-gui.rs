@@ -64,9 +64,12 @@ fn main() -> iced::Result {
     let Some(_instance) = lever_core::instance::claim() else {
         if let Some(path) = open.as_deref() {
             lever_core::instance::request_open(std::path::Path::new(path));
+        } else {
+            lever_core::instance::request_focus();
         }
         return Ok(());
     };
+    lever_core::instance::listen();
 
     iced::application(App::boot, App::update, App::view)
         .title("Lever")
