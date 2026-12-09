@@ -4,7 +4,7 @@ use crate::i18n;
 use crate::settings::Settings;
 use crate::ui;
 use iced::widget::{
-    button, checkbox, column, container, image, mouse_area, row, rule, scrollable, svg,
+    button, checkbox, column, container, image, mouse_area, row, rule, scrollable,
     text_input, Space,
 };
 use iced::{Alignment, Element, Font, Length, Subscription, Task};
@@ -44,7 +44,6 @@ pub struct Item {
 #[derive(Debug, Clone)]
 pub enum Icon {
     Png(image::Handle),
-    Svg(svg::Handle),
 }
 
 fn load_icon(path: Option<&str>) -> Option<Icon> {
@@ -58,7 +57,7 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if ext == "svg" {
-        return Some(Icon::Svg(svg::Handle::from_path(path)));
+        return None;
     }
 
     // PNG: decodifica e reduz uma vez. Reamostrar o ícone original (512px)
@@ -1583,16 +1582,15 @@ impl App {
     }
 
     fn logo(&self, size: f32) -> Element<'_, Msg> {
-        // cache do handle: recriar o handle a cada frame obrigava o resvg a
-        // reparsear o SVG em toda repintura
+        // cache do handle para não decodificar o PNG a cada repintura
         static LOGO: std::sync::OnceLock<Option<Icon>> = std::sync::OnceLock::new();
         let icon = LOGO.get_or_init(|| {
             let p = crate::install::home()
-                .join(".local/share/icons/hicolor/scalable/apps/lever.svg");
+                .join(".local/share/icons/hicolor/256x256/apps/lever.png");
             load_icon(Some(&p.display().to_string()))
         });
         match icon {
-            Some(Icon::Svg(h)) => svg(h.clone()).width(size).height(size).into(),
+            Some(Icon::Png(h)) => image(h.clone()).width(size).height(size).into(),
             _ => tx("◆").size(size * 0.8).color(ui::pal().accent).into(),
         }
     }
@@ -1761,7 +1759,6 @@ impl App {
 
             let icon_el: Element<'_, Msg> = match &item.icon {
                 Some(Icon::Png(h)) => image(h.clone()).width(30).height(30).into(),
-                Some(Icon::Svg(h)) => svg(h.clone()).width(30).height(30).into(),
                 None => container(Space::new().width(30).height(30))
                     .style(ui::card)
                     .into(),

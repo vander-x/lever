@@ -47,6 +47,9 @@ fn main() -> iced::Result {
         unsafe { std::env::set_var("WGPU_BACKEND", "vulkan") };
     }
 
+    // Antes do iced: o cosmic-text lê todas as fontes do sistema na abertura.
+    lever_core::fonts::prepare();
+
     if std::env::args().any(|a| a == "--dump") {
         for it in load_items() {
             println!(

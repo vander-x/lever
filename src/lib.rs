@@ -4,6 +4,7 @@ pub mod appimage;
 pub mod gui;
 pub mod i18n;
 pub mod desktop;
+pub mod fonts;
 pub mod install;
 pub mod instance;
 pub mod settings;
