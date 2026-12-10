@@ -66,7 +66,10 @@ impl Settings {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+        // tmp + rename: um crash no meio não deixa settings.json pela metade
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &p)?;
         Ok(())
     }
 

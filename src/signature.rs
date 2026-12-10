@@ -1,6 +1,5 @@
 //! Verificação da assinatura embutida em AppImages tipo 2 (seção `.sha256_sig`).
 
-use goblin::elf::Elf;
 use std::path::Path;
 
 const SECTION: &str = ".sha256_sig";
@@ -12,13 +11,7 @@ pub fn inspect(path: &Path) -> Option<String> {
     // mapa em vez de Vec: um AppImage de 1 GB não vira 1 GB de heap
     let data = unsafe { memmap2::Mmap::map(&file).ok()? };
     let data: &[u8] = &data;
-    let elf = Elf::parse(data).ok()?;
-    let sh = elf
-        .section_headers
-        .iter()
-        .find(|s| elf.shdr_strtab.get_at(s.sh_name) == Some(SECTION))?;
-    let start = sh.sh_offset as usize;
-    let size = sh.sh_size as usize;
+    let (start, size) = elf_section(data, SECTION)?;
     if size == 0 || start.checked_add(size)? > data.len() {
         return None;
     }
@@ -60,6 +53,52 @@ pub fn inspect(path: &Path) -> Option<String> {
     Some("unverified".into())
 }
 
+/// Offset e tamanho de uma seção de um ELF64 little-endian, sem depender de
+/// um parser completo: só o cabeçalho, a tabela de seções e a tabela de nomes.
+fn elf_section(data: &[u8], name: &str) -> Option<(usize, usize)> {
+    if data.len() < 64 || &data[..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return None;
+    }
+    let u16_at = |off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(data.get(off..off + 2)?.try_into().ok()?))
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?))
+    };
+    let u64_at = |off: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(data.get(off..off + 8)?.try_into().ok()?))
+    };
+
+    let table = u64_at(0x28)? as usize;
+    let entry = u16_at(0x3a)? as usize;
+    let count = u16_at(0x3c)? as usize;
+    let names = u16_at(0x3e)? as usize;
+    if entry < 64 || count == 0 || names >= count {
+        return None;
+    }
+
+    let header = |index: usize| -> Option<(u32, u64, u64)> {
+        let base = table.checked_add(index.checked_mul(entry)?)?;
+        Some((u32_at(base)?, u64_at(base + 0x18)?, u64_at(base + 0x20)?))
+    };
+
+    let (_, names_off, names_size) = header(names)?;
+    let names_off = names_off as usize;
+    let names_size = names_size as usize;
+    let table_bytes = data.get(names_off..names_off.checked_add(names_size)?)?;
+
+    for index in 0..count {
+        let (name_off, offset, size) = header(index)?;
+        let name_off = name_off as usize;
+        let tail = table_bytes.get(name_off..)?;
+        let end = tail.iter().position(|b| *b == 0)?;
+        if &tail[..end] == name.as_bytes() {
+            return Some((offset as usize, size as usize));
+        }
+    }
+    None
+}
+
 fn verify_pgp(signature: &str, digest: &str) -> String {
     let dir = std::env::temp_dir();
     let sig_path = dir.join(format!("lever-sig-{}.asc", std::process::id()));
@@ -95,6 +134,60 @@ fn verify_pgp(signature: &str, digest: &str) -> String {
 mod tests {
     use super::inspect;
     use std::path::Path;
+
+    fn synthetic_elf(hex: &[u8; 64]) -> Vec<u8> {
+        let names = b"\0.shstrtab\0.sha256_sig\0";
+        let shstr_name = 1u32;
+        let sig_name = 11u32;
+        let shstr_off = 64usize;
+        let sig_off = shstr_off + names.len();
+        let table_off = sig_off + 64;
+        let mut out = vec![0u8; table_off + 3 * 64];
+        out[..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2;
+        out[5] = 1;
+        out[6] = 1;
+        out[0x28..0x30].copy_from_slice(&(table_off as u64).to_le_bytes());
+        out[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        out[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        out[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
+        out[shstr_off..shstr_off + names.len()].copy_from_slice(names);
+        out[sig_off..sig_off + 64].copy_from_slice(hex);
+
+        let mut put = |index: usize, name: u32, off: usize, size: usize| {
+            let base = table_off + index * 64;
+            out[base..base + 4].copy_from_slice(&name.to_le_bytes());
+            out[base + 4..base + 8].copy_from_slice(&3u32.to_le_bytes());
+            out[base + 0x18..base + 0x20].copy_from_slice(&(off as u64).to_le_bytes());
+            out[base + 0x20..base + 0x28].copy_from_slice(&(size as u64).to_le_bytes());
+        };
+        put(1, shstr_name, shstr_off, names.len());
+        put(2, sig_name, sig_off, 64);
+        out
+    }
+
+    #[test]
+    fn assinatura_sha256_valida_e_detectada() {
+        let mut elf = synthetic_elf(&[0u8; 64]);
+        let digest = ring::digest::digest(&ring::digest::SHA256, &elf);
+        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(hex.as_bytes());
+        elf = synthetic_elf(&sig);
+        let p = std::env::temp_dir().join("lever-sig-ok.elf");
+        std::fs::write(&p, &elf).unwrap();
+        assert_eq!(inspect(&p), Some("sha256-ok".into()));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn assinatura_sha256_errada_e_mismatch() {
+        let elf = synthetic_elf(&[b'0'; 64]);
+        let p = std::env::temp_dir().join("lever-sig-bad.elf");
+        std::fs::write(&p, &elf).unwrap();
+        assert_eq!(inspect(&p), Some("mismatch".into()));
+        let _ = std::fs::remove_file(&p);
+    }
 
     #[test]
     fn arquivo_qualquer_nao_tem_assinatura() {

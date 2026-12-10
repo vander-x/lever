@@ -87,6 +87,7 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
 fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle> {
     use std::hash::{Hash, Hasher};
     let dir = crate::install::home().join(".cache/lever/icons");
+    migrate_icon_cache(&dir);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
     let file = dir.join(format!("{:016x}.rgba", hasher.finish()));
@@ -106,6 +107,25 @@ fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle>
     let _ = std::fs::create_dir_all(&dir);
     let _ = write_thumb(&file, w, h, &rgba);
     Some(image::Handle::from_rgba(w, h, rgba))
+}
+
+/// Uma vez: os thumbnails antigos em PNG não são mais lidos; some com eles.
+fn migrate_icon_cache(dir: &std::path::Path) {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let marker = dir.join(".rgba");
+        if marker.exists() {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "png") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::write(marker, b"");
+    });
 }
 
 /// Decodifica um PNG para RGBA8. Paleta, transparência e 16 bits viram RGBA.
@@ -505,6 +525,19 @@ fn stamp_last_check() {
     let _ = std::fs::write(p, now.to_string());
 }
 
+fn last_check_age() -> Option<u64> {
+    let then: u64 = std::fs::read_to_string(last_check_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now.saturating_sub(then))
+}
+
 fn last_check_label() -> Option<String> {
     let then: u64 = std::fs::read_to_string(last_check_path())
         .ok()?
@@ -730,7 +763,9 @@ impl App {
             Msg::Loaded(items) => {
                 self.items = items;
                 self.loaded = true;
-                if std::mem::take(&mut self.boot_check) {
+                if std::mem::take(&mut self.boot_check)
+                    && last_check_age().is_none_or(|age| age > 600)
+                {
                     return self.update(Msg::CheckAll);
                 }
                 Task::none()
@@ -956,24 +991,37 @@ impl App {
                         .filter(|a| a.update_info.is_some())
                         .collect();
                     let total = apps.len();
-                    let mut out = Vec::new();
-                    for (i, a) in apps.into_iter().enumerate() {
-                        if crate::update::cancelled() {
-                            break;
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let out = std::sync::Mutex::new(Vec::new());
+                    let workers = total.min(6);
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            let mut worker_tx = tx.clone();
+                            let next = &next;
+                            let out = &out;
+                            let apps = &apps;
+                            scope.spawn(move || loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(a) = apps.get(i) else { break };
+                                if crate::update::cancelled() {
+                                    break;
+                                }
+                                let _ = worker_tx.try_send(Msg::CheckProgress {
+                                    done: i,
+                                    total,
+                                    name: a.name.clone(),
+                                });
+                                match crate::check(&a.id) {
+                                    Ok((cur, latest)) if cur != latest => {
+                                        out.lock().unwrap().push((a.id.clone(), Some(latest)))
+                                    }
+                                    Ok(_) => out.lock().unwrap().push((a.id.clone(), None)),
+                                    Err(_) => {}
+                                }
+                            });
                         }
-                        let _ = tx.try_send(Msg::CheckProgress {
-                            done: i,
-                            total,
-                            name: a.name.clone(),
-                        });
-                        match crate::check(&a.id) {
-                            Ok((cur, latest)) if cur != latest => {
-                                out.push((a.id.clone(), Some(latest)))
-                            }
-                            Ok(_) => out.push((a.id.clone(), None)),
-                            Err(_) => {}
-                        }
-                    }
+                    });
+                    let out = out.into_inner().unwrap_or_default();
                     let _ = tx.try_send(Msg::Checked(out, crate::update::cancelled()));
                 });
                 Task::stream(rx)

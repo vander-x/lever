@@ -72,10 +72,21 @@ pub fn versions_equal(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// Um agente só para todas as chamadas: reusa conexão e TLS entre os apps.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .max_idle_connections_per_host(6)
+            .build();
+        ureq::Agent::new_with_config(config)
+    })
+}
+
 /// Última tag de release, lida do HTML (não consome cota da API).
 fn latest_tag(owner: &str, repo: &str) -> Result<String> {
     let url = format!("https://github.com/{owner}/{repo}/releases/latest");
-    let mut res = ureq::get(&url)
+    let mut res = agent().get(&url)
         .header("User-Agent", "lever/0.1")
         .call()
         .with_context(|| format!("consultar {url}"))?;
@@ -94,7 +105,7 @@ fn latest_tag(owner: &str, repo: &str) -> Result<String> {
 /// Nomes dos assets de uma release (HTML de expanded_assets).
 fn list_assets(owner: &str, repo: &str, tag: &str) -> Result<Vec<String>> {
     let url = format!("https://github.com/{owner}/{repo}/releases/expanded_assets/{tag}");
-    let mut res = ureq::get(&url)
+    let mut res = agent().get(&url)
         .header("User-Agent", "lever/0.1")
         .call()
         .with_context(|| format!("listar assets: {url}"))?;
@@ -160,7 +171,7 @@ fn zsync_header(text: &str, key: &str) -> Option<String> {
 }
 
 fn fetch_zsync(url: &str) -> Result<ZsyncMeta> {
-    let mut res = ureq::get(url)
+    let mut res = agent().get(url)
         .header("User-Agent", "lever/0.1")
         .call()
         .with_context(|| format!("baixar {url}"))?;
@@ -218,7 +229,7 @@ fn clear_progress(id: &str) {
 fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
     use std::io::{Read, Write};
 
-    let res = ureq::get(url)
+    let res = agent().get(url)
         .header("User-Agent", "lever/0.1")
         .call()
         .with_context(|| format!("baixar {url}"))?;
@@ -435,7 +446,7 @@ fn verify_download(
         let url = format!(
             "https://github.com/{owner}/{repo}/releases/download/{tag}/{zsync}"
         );
-        let mut res = ureq::get(&url)
+        let mut res = agent().get(&url)
             .header("User-Agent", "lever/0.1")
             .call()
             .with_context(|| format!("baixar {url}"))?;
@@ -528,7 +539,7 @@ fn urlencode(s: &str) -> String {
 }
 
 fn gh_get(url: &str) -> Result<String> {
-    let mut req = ureq::get(url).header("User-Agent", "lever/0.1");
+    let mut req = agent().get(url).header("User-Agent", "lever/0.1");
     if let Ok(token) = std::env::var("GITHUB_TOKEN") {
         if !token.is_empty() {
             req = req.header("Authorization", &format!("Bearer {token}"));
@@ -580,7 +591,7 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
         return Some(a.clone());
     }
     let latest = format!("https://github.com/{repo}/releases/latest");
-    let page = ureq::get(&latest)
+    let page = agent().get(&latest)
         .header("User-Agent", "lever/0.1")
         .call()
         .ok()?
@@ -601,7 +612,7 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
     if tag.is_empty() {
         return None;
     }
-    let html = ureq::get(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))
+    let html = agent().get(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))
         .header("User-Agent", "lever/0.1")
         .call()
         .ok()?

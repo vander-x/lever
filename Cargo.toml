@@ -1,6 +1,6 @@
 [package]
 name = "lever-core"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 description = "Integra AppImages ao desktop e mantém as atualizações"
 license = "MIT"
@@ -9,8 +9,6 @@ authors = ["vander-x <263086809+vander-x@users.noreply.github.com>"]
 [dependencies]
 anyhow = "1.0.105"
 backhand = { version = "0.25.5", default-features = false, features = ["gzip", "zstd", "error-strings", "xz"] }
-clap = { version = "4.6.10", features = ["derive"] }
-goblin = "0.10"
 memmap2 = "0.9"
 png = "0.18"
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "wayland", "thread-pool", "image-without-codecs", "fira-sans"] }
@@ -24,6 +22,8 @@ ureq = { version = "3.5.2", features = ["rustls"] }
 [profile.release]
 strip = true
 debug = 0
+lto = "thin"
+codegen-units = 1
 
 # build de debug usável: dependências otimizadas (rasterização/tls em debug é lenta demais)
 [profile.dev]

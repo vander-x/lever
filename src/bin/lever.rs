@@ -1,67 +1,154 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-#[derive(Parser)]
-#[command(name = "lever", version, about = "Integrate and update AppImages (pure Rust)")]
-struct Cli {
-    #[command(subcommand)]
-    cmd: Cmd,
+enum Cmd {
+    Integrate { path: PathBuf },
+    Open { path: PathBuf },
+    Revert { id: String },
+    List { json: bool },
+    Remove { id: String },
+    Update { id: String },
+    UpdateAll,
+    Inspect { path: PathBuf },
+    Check { id: String },
+    CheckAll,
+    Import,
+    FixIcons,
+    FixDesktop,
+    Contrast,
+    Dedupe,
+    Autodetect { apply: bool },
+    SetUpdate { id: String, repo: String, pattern: Option<String> },
 }
 
-#[derive(Subcommand)]
-enum Cmd {
-    /// Integrate an AppImage into the app menu
-    Integrate { path: PathBuf },
-    /// Open (integrate) the given AppImage, like the desktop handler
-    Open { path: PathBuf },
-    /// Go back to the previously saved version
-    Revert { id: String },
-    /// List integrated AppImages
-    List {
-        /// JSON output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Remove the integration
-    Remove { id: String },
-    /// Check and apply an update
-    Update { id: String },
-    /// Update every app that has an update source
-    UpdateAll,
-    /// Show an AppImage's metadata without integrating it
-    Inspect { path: PathBuf },
-    /// Check the latest version without downloading
-    Check { id: String },
-    /// Check every app (no download)
-    CheckAll,
-    /// Import existing integrations (Gear Lever and others)
-    Import,
-    /// Extract missing icons
-    FixIcons,
-    /// Regenerate .desktop/icons for every app (name without version, X-AppImage-Version)
-    FixDesktop,
-    /// Audit WCAG contrast of every Omarchy theme
-    Contrast,
-    /// Remove duplicate records for the same AppImage
-    Dedupe,
-    /// Detect update sources on GitHub
-    Autodetect {
-        /// Save the sources found
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Set the update source manually (GitHub owner/repo)
-    SetUpdate {
-        id: String,
-        repo: String,
-        pattern: Option<String>,
-    },
+fn print_help() {
+    println!(
+        "Integrate and update AppImages (pure Rust)\n\n\
+         Usage: lever <COMMAND>\n\n\
+         Commands:\n\
+         \x20 integrate <PATH>     Integrate an AppImage into the app menu\n\
+         \x20 open <PATH>          Open (integrate) the given AppImage\n\
+         \x20 revert <ID>          Go back to the previously saved version\n\
+         \x20 list [--json]        List integrated AppImages\n\
+         \x20 remove <ID>          Remove the integration\n\
+         \x20 update <ID>          Check and apply an update\n\
+         \x20 update-all           Update every app that has an update source\n\
+         \x20 inspect <PATH>       Show an AppImage's metadata without integrating\n\
+         \x20 check <ID>           Check the latest version without downloading\n\
+         \x20 check-all            Check every app (no download)\n\
+         \x20 import               Import existing integrations\n\
+         \x20 fix-icons            Extract missing icons\n\
+         \x20 fix-desktop          Regenerate .desktop/icons for every app\n\
+         \x20 contrast             Audit WCAG contrast of every Omarchy theme\n\
+         \x20 dedupe               Remove duplicate records for the same AppImage\n\
+         \x20 autodetect [--apply] Detect update sources on GitHub\n\
+         \x20 set-update <ID> <OWNER/REPO> [PATTERN]\n\n\
+         Options:\n\
+         \x20 -h, --help           Print help\n\
+         \x20 -V, --version        Print version"
+    );
+}
+
+fn parse_args() -> Result<Cmd> {
+    let mut args = std::env::args().skip(1);
+    let Some(command) = args.next() else {
+        print_help();
+        std::process::exit(2);
+    };
+    if command == "-h" || command == "--help" || command == "help" {
+        print_help();
+        std::process::exit(0);
+    }
+    if command == "-V" || command == "--version" {
+        println!("lever {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+    let rest: Vec<String> = args.collect();
+    let need = |i: usize, what: &str| -> Result<String> {
+        rest.get(i)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("faltou {what} (use --help)"))
+    };
+    let cmd = match command.as_str() {
+        "integrate" => Cmd::Integrate {
+            path: PathBuf::from(need(0, "o caminho do AppImage")?),
+        },
+        "open" => Cmd::Open {
+            path: PathBuf::from(need(0, "o caminho do AppImage")?),
+        },
+        "revert" => Cmd::Revert {
+            id: need(0, "o id")?,
+        },
+        "list" => Cmd::List {
+            json: rest.iter().any(|a| a == "--json"),
+        },
+        "remove" => Cmd::Remove {
+            id: need(0, "o id")?,
+        },
+        "update" => Cmd::Update {
+            id: need(0, "o id")?,
+        },
+        "update-all" => Cmd::UpdateAll,
+        "inspect" => Cmd::Inspect {
+            path: PathBuf::from(need(0, "o caminho do AppImage")?),
+        },
+        "check" => Cmd::Check {
+            id: need(0, "o id")?,
+        },
+        "check-all" => Cmd::CheckAll,
+        "import" => Cmd::Import,
+        "fix-icons" => Cmd::FixIcons,
+        "fix-desktop" => Cmd::FixDesktop,
+        "contrast" => Cmd::Contrast,
+        "dedupe" => Cmd::Dedupe,
+        "autodetect" => Cmd::Autodetect {
+            apply: rest.iter().any(|a| a == "--apply"),
+        },
+        "set-update" => Cmd::SetUpdate {
+            id: need(0, "o id")?,
+            repo: need(1, "o repositório owner/repo")?,
+            pattern: rest.get(2).cloned(),
+        },
+        other => anyhow::bail!("comando desconhecido: {other} (use --help)"),
+    };
+    match &cmd {
+        Cmd::List { .. } => {
+            if let Some(extra) = rest.iter().find(|a| *a != "--json") {
+                anyhow::bail!("argumento sobrando: {extra}");
+            }
+        }
+        Cmd::Autodetect { .. } => {
+            if let Some(extra) = rest.iter().find(|a| *a != "--apply") {
+                anyhow::bail!("argumento sobrando: {extra}");
+            }
+        }
+        Cmd::SetUpdate { .. } => {
+            if let Some(extra) = rest.get(3) {
+                anyhow::bail!("argumento sobrando: {extra}");
+            }
+        }
+        Cmd::Integrate { .. }
+        | Cmd::Open { .. }
+        | Cmd::Inspect { .. }
+        | Cmd::Revert { .. }
+        | Cmd::Remove { .. }
+        | Cmd::Update { .. }
+        | Cmd::Check { .. } => {
+            if let Some(extra) = rest.get(1) {
+                anyhow::bail!("argumento sobrando: {extra}");
+            }
+        }
+        _ => {
+            if let Some(extra) = rest.first() {
+                anyhow::bail!("argumento sobrando: {extra}");
+            }
+        }
+    }
+    Ok(cmd)
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
+    match parse_args()? {
         Cmd::Integrate { path } => {
             let rec = lever_core::integrate(&path)?;
             println!("integrated: {} ({}) -> {}", rec.name, rec.id, rec.desktop_path);
@@ -185,18 +272,50 @@ fn main() -> Result<()> {
             println!("{n} integration(s) imported");
         }
         Cmd::CheckAll => {
-            let mut n = 0;
-            for a in lever_core::list()? {
-                if a.update_info.is_none() {
-                    continue;
+            enum Line {
+                Update(String, String, String),
+                Current(String),
+                Error(String),
+            }
+            let apps: Vec<_> = lever_core::list()?
+                .into_iter()
+                .filter(|a| a.update_info.is_some())
+                .collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results = std::sync::Mutex::new(Vec::new());
+            let workers = apps.len().min(6);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(a) = apps.get(i) else { break };
+                        let line = match lever_core::check(&a.id) {
+                            Ok((cur, latest)) if cur != latest => {
+                                Line::Update(a.name.clone(), cur, latest)
+                            }
+                            Ok(_) => Line::Current(a.name.clone()),
+                            Err(e) => Line::Error(format!("{} ({e:#})", a.name)),
+                        };
+                        results.lock().unwrap().push(line);
+                    });
                 }
-                match lever_core::check(&a.id) {
-                    Ok((cur, latest)) if cur != latest => {
+            });
+            let mut results = results.into_inner().unwrap_or_default();
+            results.sort_by(|a, b| match (a, b) {
+                (Line::Update(x, ..), Line::Update(y, ..))
+                | (Line::Current(x), Line::Current(y))
+                | (Line::Error(x), Line::Error(y)) => x.cmp(y),
+                _ => std::cmp::Ordering::Equal,
+            });
+            let mut n = 0;
+            for line in results {
+                match line {
+                    Line::Update(name, cur, latest) => {
                         n += 1;
-                        println!("update available: {} ({} -> {})", a.name, cur, latest);
+                        println!("update available: {name} ({cur} -> {latest})");
                     }
-                    Ok(_) => println!("up to date: {}", a.name),
-                    Err(e) => println!("error: {} ({e:#})", a.name),
+                    Line::Current(name) => println!("up to date: {name}"),
+                    Line::Error(msg) => println!("error: {msg}"),
                 }
             }
             println!("total with updates: {n}");
