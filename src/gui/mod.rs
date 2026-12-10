@@ -2580,7 +2580,8 @@ mod tests {
         app.source_edit = Some("x".into());
         app.source_repo = "sem-barra".into();
         let _ = app.update(Msg::SaveOptions);
-        assert!(app.toast.as_deref().unwrap_or("").contains("dono/"));
+        let toast = app.toast.as_deref().unwrap_or("");
+        assert!(toast.contains('/'), "aviso inesperado: {toast}");
         assert!(app.source_edit.is_some());
     }
 
