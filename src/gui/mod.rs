@@ -86,7 +86,7 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
 /// Ícone 72px, em RGBA cru no cache (sem decodificar PNG a cada abertura).
 fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle> {
     use std::hash::{Hash, Hasher};
-    let dir = crate::install::home().join(".cache/lever/icons");
+    let dir = crate::install::cache_home().join("lever/icons");
     migrate_icon_cache(&dir);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -489,7 +489,7 @@ pub fn load_items() -> Vec<Item> {
 }
 
 fn window_size_path() -> std::path::PathBuf {
-    crate::install::home().join(".cache/lever/window")
+    crate::install::cache_home().join("lever/window")
 }
 
 /// Tamanho salvo da janela. O Wayland não deixa o app escolher a posição.
@@ -513,7 +513,7 @@ fn save_window_size(w: f32, h: f32) {
 }
 
 fn last_check_path() -> std::path::PathBuf {
-    crate::install::home().join(".cache/lever/last-check")
+    crate::install::cache_home().join("lever/last-check")
 }
 
 fn stamp_last_check() {
@@ -632,10 +632,6 @@ fn update_summary(
     parts.join(" — ")
 }
 
-fn toast_task(text: String) -> Task<Msg> {
-    toast_task_after(text, 4200)
-}
-
 /// Some notices are long enough to need more than the default four seconds.
 ///
 /// O timer carrega o texto: um aviso antigo que dispara atrasado não pode
@@ -741,20 +737,24 @@ impl App {
     }
 
     fn say(&mut self, msg: String) -> Task<Msg> {
-        self.toast = Some(msg.clone());
         self.busy = None;
         self.items = load_items();
         self.loaded = true;
         self.confirm = None;
-        toast_task(msg)
+        self.announce(msg, 4200)
+    }
+
+    /// Mostra um aviso e agenda a limpeza dele.
+    fn announce(&mut self, text: String, ms: u64) -> Task<Msg> {
+        self.toast = Some(text.clone());
+        toast_task_after(text, ms)
     }
 
     /// Aviso que não mexeu na lista: recarregar aqui apagaria os `new_version`
     /// que a verificação marcou, e o botão voltaria a "Verificar" sem motivo.
     fn notice(&mut self, msg: String) -> Task<Msg> {
-        self.toast = Some(msg.clone());
         self.busy = None;
-        toast_task(msg)
+        self.announce(msg, 4200)
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -981,9 +981,8 @@ impl App {
                     }
                 }
                 let summary = update_summary(&updated, checked, &errors, cancelled);
-                self.toast = Some(summary.clone());
                 // o resumo pode ter várias linhas: fica mais tempo que um aviso comum
-                toast_task_after(summary, 7000)
+                self.announce(summary, 7000)
             }
             Msg::CheckAll
                 if self.busy.is_some() || self.confirm.is_some() || self.pending.is_some() =>
@@ -994,56 +993,30 @@ impl App {
                 self.busy = Some("*".into());
                 self.toast = Some(i18n::t("querying updates…").into());
                 crate::update::reset_cancel();
-                let (mut tx, rx) = iced::futures::channel::mpsc::channel(64);
+                let (tx, rx) = iced::futures::channel::mpsc::channel(64);
                 std::thread::spawn(move || {
-                    let apps: Vec<_> = crate::list()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|a| a.update_info.is_some())
-                        .collect();
-                    let total = apps.len();
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let done = std::sync::atomic::AtomicUsize::new(0);
-                    let out = std::sync::Mutex::new(Vec::new());
-                    let errors = std::sync::Mutex::new(Vec::new());
-                    let workers = total.min(6);
-                    std::thread::scope(|scope| {
-                        for _ in 0..workers {
-                            let mut worker_tx = tx.clone();
-                            let next = &next;
-                            let done = &done;
-                            let out = &out;
-                            let errors = &errors;
-                            let apps = &apps;
-                            scope.spawn(move || loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(a) = apps.get(i) else { break };
-                                if crate::update::cancelled() {
-                                    break;
-                                }
-                                let _ = worker_tx.try_send(Msg::CheckProgress {
-                                    done: done.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                                    total,
-                                    name: a.name.clone(),
-                                });
-                                match crate::check(&a.id) {
-                                    Ok((cur, latest)) if cur != latest => {
-                                        out.lock().unwrap().push((a.id.clone(), Some(latest)))
-                                    }
-                                    Ok(_) => out.lock().unwrap().push((a.id.clone(), None)),
-                                    Err(e) => {
-                                        errors.lock().unwrap().push(format!("{}: {e:#}", a.name))
-                                    }
-                                }
-                            });
-                        }
+                    let tx = std::sync::Mutex::new(tx);
+                    let outcome = crate::check_all(6, |a, done, total| {
+                        let _ = tx.lock().unwrap().try_send(Msg::CheckProgress {
+                            done,
+                            total,
+                            name: a.name.clone(),
+                        });
                     });
-                    let out = out.into_inner().unwrap_or_default();
-                    let errors = errors.into_inner().unwrap_or_default();
-                    let _ = tx.try_send(Msg::Checked(
-                        out,
+                    let list = outcome
+                        .results
+                        .into_iter()
+                        .map(|h| (h.id, h.latest))
+                        .collect();
+                    let errors = outcome
+                        .errors
+                        .into_iter()
+                        .map(|(name, error)| format!("{name}: {error}"))
+                        .collect();
+                    let _ = tx.lock().unwrap().try_send(Msg::Checked(
+                        list,
                         errors,
-                        crate::update::cancelled(),
+                        outcome.cancelled,
                     ));
                 });
                 Task::stream(rx)
@@ -1106,8 +1079,7 @@ impl App {
                     // o detalhe fica na barra de erro, com Copiar
                     self.error = Some(errors.join("\n"));
                 }
-                self.toast = Some(summary.clone());
-                toast_task(summary)
+                self.announce(summary, 4200)
             }
             Msg::SourceEdit(id) => {
                 self.expanded = None;
@@ -1287,8 +1259,7 @@ impl App {
                 self.busy = None;
                 let task = self.update(Msg::SourceEdit(id));
                 let text = i18n::tf("source detected: {}", &[&repo]);
-                self.toast = Some(text.clone());
-                Task::batch([task, toast_task(text)])
+                Task::batch([task, self.announce(text, 4200)])
             }
             Msg::DetectedSource(_, None) => {
                 self.busy = None;
@@ -1305,12 +1276,8 @@ impl App {
             }
             Msg::RegisterHandler => {
                 let ok = std::process::Command::new("xdg-mime")
-                    .args([
-                        "default",
-                        "lever-handler.desktop",
-                        "application/vnd.appimage",
-                        "application/x-appimage",
-                    ])
+                    .args(["default", crate::install::HANDLER])
+                    .args(crate::install::APPIMAGE_MIMES)
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);
@@ -1362,8 +1329,7 @@ impl App {
                 }
                 let _ = crate::save_settings(self.settings.clone());
                 let text = i18n::t("settings saved");
-                self.toast = Some(text.clone());
-                toast_task(text)
+                self.announce(text, 4200)
             }
             Msg::Updated { id, version } => {
                 self.updated.insert(id.clone());
@@ -1371,8 +1337,7 @@ impl App {
                 self.items = load_items();
                 self.loaded = true;
                 let text = i18n::tf("{} updated to {}", &[&id, &version]);
-                self.toast = Some(text.clone());
-                toast_task(text)
+                self.announce(text, 4200)
             }
             Msg::Toast(t) => self.say(t),
             Msg::Notice(t) => self.notice(t),
@@ -1392,8 +1357,7 @@ impl App {
                 if let Some(e) = self.error.clone() {
                     copy_to_clipboard(&e);
                     let text = i18n::t("error copied");
-                    self.toast = Some(text.clone());
-                    return toast_task(text);
+                    return self.announce(text, 4200);
                 }
                 Task::none()
             }

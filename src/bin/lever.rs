@@ -277,30 +277,21 @@ fn main() -> Result<()> {
                 Current(String),
                 Error(String),
             }
-            let apps: Vec<_> = lever_core::list()?
+            let outcome = lever_core::check_all(6, |_, _, _| {});
+            let mut results: Vec<Line> = outcome
+                .results
                 .into_iter()
-                .filter(|a| a.update_info.is_some())
+                .map(|h| match h.latest {
+                    Some(latest) => Line::Update(h.name, h.cur, latest),
+                    None => Line::Current(h.name),
+                })
                 .collect();
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let results = std::sync::Mutex::new(Vec::new());
-            let workers = apps.len().min(6);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(a) = apps.get(i) else { break };
-                        let line = match lever_core::check(&a.id) {
-                            Ok((cur, latest)) if cur != latest => {
-                                Line::Update(a.name.clone(), cur, latest)
-                            }
-                            Ok(_) => Line::Current(a.name.clone()),
-                            Err(e) => Line::Error(format!("{} ({e:#})", a.name)),
-                        };
-                        results.lock().unwrap().push(line);
-                    });
-                }
-            });
-            let mut results = results.into_inner().unwrap_or_default();
+            results.extend(
+                outcome
+                    .errors
+                    .into_iter()
+                    .map(|(name, error)| Line::Error(format!("{name} ({error})"))),
+            );
             results.sort_by(|a, b| match (a, b) {
                 (Line::Update(x, ..), Line::Update(y, ..))
                 | (Line::Current(x), Line::Current(y))

@@ -176,6 +176,83 @@ pub fn check(id: &str) -> Result<(String, String)> {
     }
 }
 
+/// Um app verificado, com a versão nova quando há atualização.
+pub struct CheckedApp {
+    pub id: String,
+    pub name: String,
+    pub cur: String,
+    pub latest: Option<String>,
+}
+
+/// Resultado de uma verificação de todos os apps.
+pub struct CheckAllOutcome {
+    pub results: Vec<CheckedApp>,
+    pub errors: Vec<(String, String)>,
+    pub cancelled: bool,
+}
+
+/// Verifica todos os apps com fonte de atualização em paralelo.
+///
+/// `progress` recebe (app, quantos já terminaram, total) de qualquer worker.
+/// É o mesmo laço usado pela GUI e pelo `check-all`, para os dois não
+/// divergirem em concorrência, cancelamento ou coleta de erro.
+pub fn check_all<F>(concurrency: usize, progress: F) -> CheckAllOutcome
+where
+    F: Fn(&AppRecord, usize, usize) + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let apps: Vec<_> = list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.update_info.is_some())
+        .collect();
+    let total = apps.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let errors = Mutex::new(Vec::new());
+    let workers = total.min(concurrency.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(a) = apps.get(i) else { break };
+                if update::cancelled() {
+                    break;
+                }
+                progress(a, done.fetch_add(1, Ordering::Relaxed), total);
+                match check(&a.id) {
+                    Ok((cur, latest)) if cur != latest => {
+                        results.lock().unwrap().push(CheckedApp {
+                            id: a.id.clone(),
+                            name: a.name.clone(),
+                            cur,
+                            latest: Some(latest),
+                        })
+                    }
+                    Ok((cur, _)) => results.lock().unwrap().push(CheckedApp {
+                        id: a.id.clone(),
+                        name: a.name.clone(),
+                        cur,
+                        latest: None,
+                    }),
+                    Err(e) => errors
+                        .lock()
+                        .unwrap()
+                        .push((a.name.clone(), format!("{e:#}"))),
+                }
+            });
+        }
+    });
+    CheckAllOutcome {
+        results: results.into_inner().unwrap_or_default(),
+        errors: errors.into_inner().unwrap_or_default(),
+        cancelled: update::cancelled(),
+    }
+}
+
 /// Configurações atuais.
 pub fn settings() -> settings::Settings {
     settings::Settings::load()
@@ -194,7 +271,7 @@ pub fn save_settings(s: settings::Settings) -> Result<()> {
 /// sem mudanças não abre arquivo nenhum.
 pub fn import_existing_if_changed() -> Result<usize> {
     let dir = install::desktop_dir();
-    let stamp = install::home().join(".cache/lever/import.stamp");
+    let stamp = install::cache_home().join("lever/import.stamp");
     let now = dir_fingerprint(&dir);
     if std::fs::read_to_string(&stamp).ok().as_deref() == Some(now.as_str()) {
         return Ok(0);

@@ -8,6 +8,16 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Mutex, OnceLock};
 
+/// Remove o download em andamento em qualquer saída. Depois de `install_new`
+/// o arquivo já foi movido, então o Drop vira no-op.
+struct Cleanup(String);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GhSource {
     pub owner: String,
@@ -360,6 +370,7 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
         src.owner, src.repo, tag, asset
     );
     let tmp = format!("{}.new", rec.appimage_path);
+    let _cleanup = Cleanup(tmp.clone());
     let zsync_name = format!("{asset}.zsync");
     if delta_enabled() && assets.iter().any(|a| a == &zsync_name) {
         let zsync_url = format!(
@@ -374,11 +385,9 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
                 install_new(rec, &tmp)?;
                 return Ok(Some(tag));
             }
-            let _ = fs::remove_file(&tmp);
         }
     }
     if let Err(e) = download_to(&url, &rec.id, std::path::Path::new(&tmp)) {
-        let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     if let Err(e) = verify_download(
@@ -389,11 +398,9 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
         asset,
         &assets,
     ) {
-        let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
-        let _ = fs::remove_file(&tmp);
         bail!("assinatura do AppImage não confere");
     }
     install_new(rec, &tmp)?;
@@ -408,34 +415,29 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
         }
     }
     let tmp = format!("{}.new", rec.appimage_path);
+    let _cleanup = Cleanup(tmp.clone());
     let mut delta = false;
     if delta_enabled() {
         match try_delta(rec, &control, &tmp) {
             Ok(()) => delta = true,
-            Err(_) => {
-                let _ = fs::remove_file(&tmp);
-            }
+            Err(_) => {}
         }
     }
     if !delta {
         if let Err(e) = download_to(&control.url, &rec.id, std::path::Path::new(&tmp)) {
-            let _ = fs::remove_file(&tmp);
             return Err(e);
         }
     }
     if !is_elf(std::path::Path::new(&tmp)) {
-        let _ = fs::remove_file(&tmp);
         bail!("download não é um AppImage (assinatura ELF ausente)");
     }
     if !delta {
         let got = sha1_file(std::path::Path::new(&tmp))?;
         if !got.eq_ignore_ascii_case(&control.sha1) {
-            let _ = fs::remove_file(&tmp);
             bail!("SHA-1 não confere (esperado {}, obtido {got})", control.sha1);
         }
     }
     if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
-        let _ = fs::remove_file(&tmp);
         bail!("assinatura do AppImage não confere");
     }
     install_new(rec, &tmp)?;
@@ -546,7 +548,7 @@ struct DetectCache {
 }
 
 fn cache_path() -> std::path::PathBuf {
-    crate::install::home().join(".cache/lever/detect.json")
+    crate::install::cache_home().join("lever/detect.json")
 }
 
 impl DetectCache {
@@ -557,11 +559,8 @@ impl DetectCache {
             .unwrap_or_default()
     }
     fn save(&self) {
-        if let Some(d) = cache_path().parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(cache_path(), s);
+            let _ = crate::install::write_atomic(&cache_path(), s.as_bytes());
         }
     }
 }

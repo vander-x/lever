@@ -8,31 +8,21 @@
 use crate::state::AppRecord;
 use std::path::{Path, PathBuf};
 
-fn home() -> PathBuf {
-    crate::install::home()
-}
-
-fn xdg(var: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(var)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(fallback))
-}
-
 pub fn roots() -> Vec<PathBuf> {
     vec![
-        xdg("XDG_CONFIG_HOME", ".config"),
-        xdg("XDG_DATA_HOME", ".local/share"),
-        xdg("XDG_CACHE_HOME", ".cache"),
-        xdg("XDG_STATE_HOME", ".local/state"),
+        crate::install::config_home(),
+        crate::install::data_home(),
+        crate::install::cache_home(),
+        crate::install::state_home(),
     ]
 }
 
 fn autostart_dir() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config").join("autostart")
+    crate::install::config_home().join("autostart")
 }
 
 fn applications_dir() -> PathBuf {
-    xdg("XDG_DATA_HOME", ".local/share").join("applications")
+    crate::install::data_home().join("applications")
 }
 
 pub fn variants(rec: &AppRecord) -> Vec<String> {
@@ -113,15 +103,14 @@ pub fn preview(rec: &AppRecord) -> Vec<PathBuf> {
 }
 
 fn reserved(p: &Path) -> bool {
-    let home = home();
     [
-        home.join(".config/lever"),
-        home.join(".local/share/lever"),
-        home.join(".cache/lever"),
-        home.join(".local/state/lever"),
+        crate::install::config_home(),
+        crate::install::data_home(),
+        crate::install::cache_home(),
+        crate::install::state_home(),
     ]
     .iter()
-    .any(|own| own == p)
+    .any(|base| base.join("lever") == p)
 }
 
 fn allowed(p: &Path) -> bool {
@@ -197,8 +186,8 @@ mod tests {
 
     #[test]
     fn nunca_apaga_o_estado_do_lever() {
-        let home = home();
-        assert!(reserved(&home.join(".local/share/lever")));
+        let home = crate::install::home();
+        assert!(reserved(&crate::install::data_home().join("lever")));
         assert!(!reserved(&home.join(".local/share/anicraft")));
     }
 

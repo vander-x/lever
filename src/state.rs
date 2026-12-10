@@ -35,7 +35,7 @@ pub struct State {
 }
 
 fn state_path() -> PathBuf {
-    install::home().join(".local/share/lever/apps.json")
+    install::data_home().join("lever/apps.json")
 }
 
 impl State {
@@ -60,11 +60,9 @@ impl State {
             .write(true)
             .open(p.with_extension("lock"))?;
         lock.lock()?;
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, &p)?;
+        let result = install::write_atomic(&p, serde_json::to_string_pretty(self)?.as_bytes());
         let _ = lock.unlock();
-        Ok(())
+        result
     }
 
     pub fn get(&self, id: &str) -> Option<&AppRecord> {

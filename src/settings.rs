@@ -35,7 +35,7 @@ impl Default for Settings {
 }
 
 fn config_path() -> PathBuf {
-    crate::install::home().join(".config/lever/settings.json")
+    crate::install::config_home().join("lever/settings.json")
 }
 
 /// Expande `~` e devolve caminho absoluto.
@@ -60,14 +60,7 @@ impl Settings {
 
     pub fn save(&self) -> Result<()> {
         let p = config_path();
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // tmp + rename: um crash no meio não deixa settings.json pela metade
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, &p)?;
-        Ok(())
+        crate::install::write_atomic(&p, serde_json::to_string_pretty(self)?.as_bytes())
     }
 
     pub fn folder(&self) -> PathBuf {

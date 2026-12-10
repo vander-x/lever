@@ -14,12 +14,57 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME não definido"))
 }
 
+/// Base XDG com fallback para `$HOME`, como manda a spec (valor relativo é
+/// ignorado). Centraliza os caminhos que antes eram escritos à mão em oito
+/// arquivos e ignoravam `XDG_*_HOME`.
+fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(fallback))
+}
+
+pub fn config_home() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+pub fn data_home() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+pub fn cache_home() -> PathBuf {
+    xdg_dir("XDG_CACHE_HOME", ".cache")
+}
+
+pub fn state_home() -> PathBuf {
+    xdg_dir("XDG_STATE_HOME", ".local/state")
+}
+
+/// Escrita atômica: um crash no meio não deixa JSON pela metade. O tmp fica no
+/// mesmo diretório para o rename ser atômico.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "lever".into());
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("gravar {}", path.display()));
+    }
+    Ok(())
+}
+
 pub fn desktop_dir() -> PathBuf {
-    home().join(".local/share/applications")
+    data_home().join("applications")
 }
 
 pub fn icon_root() -> PathBuf {
-    home().join(".local/share/icons/hicolor")
+    data_home().join("icons/hicolor")
 }
 
 fn icon_dir_for(ext: &str) -> PathBuf {
@@ -339,7 +384,9 @@ pub fn refresh_caches() {
         .status();
 }
 
-const HANDLER: &str = "lever-handler.desktop";
+pub const HANDLER: &str = "lever-handler.desktop";
+pub const APPIMAGE_MIMES: [&str; 2] =
+    ["application/vnd.appimage", "application/x-appimage"];
 
 fn mime_default(mime: &str) -> Option<String> {
     let out = Command::new("xdg-mime")
@@ -355,9 +402,9 @@ fn mime_default(mime: &str) -> Option<String> {
 ///
 /// O tipo novo manda; o antigo só é consultado quando o primeiro está vazio.
 pub fn handler_is_default() -> bool {
-    match mime_default("application/vnd.appimage") {
+    match mime_default(APPIMAGE_MIMES[0]) {
         Some(default) => default == HANDLER,
-        None => mime_default("application/x-appimage").as_deref() == Some(HANDLER),
+        None => mime_default(APPIMAGE_MIMES[1]).as_deref() == Some(HANDLER),
     }
 }
 

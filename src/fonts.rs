@@ -13,8 +13,7 @@ pub fn prepare() {
         return;
     }
 
-    let home = crate::install::home();
-    let cache = home.join(".cache/lever");
+    let cache = crate::install::cache_home().join("lever");
     let _ = std::fs::create_dir_all(&cache);
     let conf = cache.join("fonts.conf");
     let stamp_file = cache.join("fonts.stamp");

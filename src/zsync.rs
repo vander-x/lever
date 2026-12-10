@@ -240,6 +240,11 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
     let size = control.blocksize;
     let last = count - 1;
     let partial = control.length % size as u64 != 0;
+    // Orçamento de MD4: padding/trechos repetidos fazem a chave fraca casar
+    // em quase todo byte e o laço hashearia gigabytes. Ao estourar, paramos de
+    // casar; o que sobrou é baixado no update normal.
+    const MAX_STRONG_HASHES: usize = 200_000;
+    let mut hashes = 0usize;
     if old.len() >= size {
         let (mut a, mut b) = rsum(&old[..size]);
         let mut offset = 0usize;
@@ -251,21 +256,29 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
                 if index < count
                     && !(partial && index == last)
                     && sources[index].is_none()
-                    && strong_eq(
-                        &old[offset..offset + size],
-                        &control.blocks[index],
-                        control.strong_bytes,
-                    )
+                    && {
+                        hashes += 1;
+                        hashes <= MAX_STRONG_HASHES
+                            && strong_eq(
+                                &old[offset..offset + size],
+                                &control.blocks[index],
+                                control.strong_bytes,
+                            )
+                    }
                 {
                     sources[index] = Some(offset as u64);
                     let paired = control.seq_matches >= 2
                         && index + 1 < count
                         && offset + 2 * size <= old.len()
-                        && strong_eq(
-                            &old[offset + size..offset + 2 * size],
-                            &control.blocks[index + 1],
-                            control.strong_bytes,
-                        );
+                        && {
+                            hashes += 1;
+                            hashes <= MAX_STRONG_HASHES
+                                && strong_eq(
+                                    &old[offset + size..offset + 2 * size],
+                                    &control.blocks[index + 1],
+                                    control.strong_bytes,
+                                )
+                        };
                     if paired {
                         sources[index + 1] = Some((offset + size) as u64);
                     }
@@ -281,38 +294,57 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
             }
 
             let key = pack(a, b, control.rsum_bytes);
-            for &index in lookup(key) {
-                let index = index as usize;
-                if sources[index].is_some() || (partial && index == last) {
-                    continue;
-                }
-                if !strong_eq(&old[offset..offset + size], &control.blocks[index], control.strong_bytes) {
-                    continue;
-                }
-                if control.seq_matches >= 2 && index + 1 < count {
-                    // Dois blocos seguidos: reduz o falso positivo dos poucos
-                    // bytes de checksum que o zsync costuma publicar.
-                    if offset + 2 * size <= old.len()
-                        && strong_eq(
-                            &old[offset + size..offset + 2 * size],
-                            &control.blocks[index + 1],
-                            control.strong_bytes,
-                        )
-                    {
-                        sources[index] = Some(offset as u64);
-                        sources[index + 1] = Some((offset + size) as u64);
-                        offset += 2 * size;
-                        if offset + size > old.len() {
-                            break;
-                        }
-                        let (na, nb) = rsum(&old[offset..offset + size]);
-                        a = na;
-                        b = nb;
-                        continue 'scan;
+            let candidates = lookup(key);
+            // Chave fraca comum (padding/trechos repetidos) fazia o laço hashear
+            // MD4 de milhares de blocos a cada byte — 190 MB viravam minutos de
+            // CPU. Acima deste limite os blocos vão no download normal; o
+            // arquivo continua correto, só reaproveita menos.
+            if candidates.len() <= 4 {
+                for &index in candidates {
+                    let index = index as usize;
+                    if sources[index].is_some() || (partial && index == last) {
+                        continue;
                     }
-                    continue;
+                    hashes += 1;
+                    if hashes > MAX_STRONG_HASHES {
+                        break 'scan;
+                    }
+                    if !strong_eq(
+                        &old[offset..offset + size],
+                        &control.blocks[index],
+                        control.strong_bytes,
+                    ) {
+                        continue;
+                    }
+                    if control.seq_matches >= 2 && index + 1 < count {
+                        // Dois blocos seguidos: reduz o falso positivo dos poucos
+                        // bytes de checksum que o zsync costuma publicar.
+                        if offset + 2 * size <= old.len()
+                            && {
+                                hashes += 1;
+                                hashes <= MAX_STRONG_HASHES
+                                    && strong_eq(
+                                        &old[offset + size..offset + 2 * size],
+                                        &control.blocks[index + 1],
+                                        control.strong_bytes,
+                                    )
+                            }
+                        {
+                            sources[index] = Some(offset as u64);
+                            sources[index + 1] = Some((offset + size) as u64);
+                            offset += 2 * size;
+                            if offset + size > old.len() {
+                                break;
+                            }
+                            let (na, nb) = rsum(&old[offset..offset + size]);
+                            a = na;
+                            b = nb;
+                            continue 'scan;
+                        }
+                        continue;
+                    }
+                    sources[index] = Some(offset as u64);
                 }
-                sources[index] = Some(offset as u64);
             }
 
             if offset + size >= old.len() {
@@ -332,14 +364,15 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
     // Conteúdo repetido pode ter casado com a cópia errada durante a rolagem.
     // Segunda passada: o bloco na posição alinhada, se o forte bater.
     for index in 0..count.saturating_sub(partial as usize) {
-        if sources[index].is_some() {
+        if sources[index].is_some() || hashes > MAX_STRONG_HASHES {
             continue;
         }
         let start = index * size;
-        if start + size <= old.len()
-            && strong_eq(&old[start..start + size], &control.blocks[index], control.strong_bytes)
-        {
-            sources[index] = Some(start as u64);
+        if start + size <= old.len() {
+            hashes += 1;
+            if strong_eq(&old[start..start + size], &control.blocks[index], control.strong_bytes) {
+                sources[index] = Some(start as u64);
+            }
         }
     }
 

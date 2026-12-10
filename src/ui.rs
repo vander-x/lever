@@ -238,7 +238,7 @@ static RADIUS_REFRESHING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn radius_cache() -> std::path::PathBuf {
-    crate::install::home().join(".cache/lever/radius")
+    crate::install::cache_home().join("lever/radius")
 }
 
 fn cached_rounding() -> f32 {
@@ -319,16 +319,19 @@ pub fn palette_for(dir: &std::path::Path) -> Option<Pal> {
     if c.is_empty() {
         return None;
     }
+    // Uma única fonte para os defaults: antes estes valores eram reescritos
+    // aqui e já tinham divergido do fallback (texto, perigo, on_accent).
+    let fallback = fallback_pal();
     let get = |k: &str, def: Color| c.get(k).map(|v| hex(v, def)).unwrap_or(def);
-    let window = get("background", Color::from_rgb8(11, 12, 22));
+    let window = get("background", fallback.window);
     let surface = get("lighter_background", mix(window, Color::WHITE, 0.06));
-    let text = get("foreground", Color::WHITE);
-    let accent = get("accent", Color::from_rgb8(130, 251, 156));
-    let dark_on = Color::from_rgb8(8, 10, 12);
+    let text = get("foreground", fallback.text);
+    let accent = get("accent", fallback.accent);
+    let dark_on = fallback.on_accent;
     let light_on = Color::from_rgb8(250, 250, 252);
-    let red = get("red", Color::from_rgb8(255, 95, 102));
+    let red = get("red", fallback.danger);
     let red = if red.g > red.r * 1.1 {
-        Color::from_rgb8(255, 95, 102)
+        fallback.danger
     } else {
         red
     };
@@ -347,7 +350,7 @@ pub fn palette_for(dir: &std::path::Path) -> Option<Pal> {
         accent,
         on_accent: readable_on(accent, dark_on, light_on, dark_on, MIN_CONTRAST),
         danger: readable_on_both(window, surface, red, text, MIN_CONTRAST),
-        success: get("green", Color::from_rgb8(79, 232, 143)),
+        success: get("green", fallback.success),
     })
 }
 
