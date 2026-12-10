@@ -13,6 +13,7 @@ pub mod signature;
 pub mod state;
 pub mod ui;
 pub mod update;
+pub mod zsync;
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};

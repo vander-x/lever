@@ -61,11 +61,12 @@ lever remove <id>                          # undo the integration
 - All network access is HTTPS to `github.com`.
 - The update source is the AppImage's own update information. When it is missing, Lever searches GitHub for a repository whose name matches the app and only accepts one that publishes a Linux AppImage.
 - A download is written next to the old file and only replaces it after the ELF signature, the `Content-Length` and, when published, the `.zsync` SHA-1 all match. A mismatch aborts first.
+- When the release publishes a `.zsync`, updates are deltas: Lever matches the blocks of the current AppImage and downloads only the missing ranges with HTTP Range, then checks the full SHA-1 before the swap. Anything unexpected (no Range support, a short range, a block or the final SHA mismatch) falls back to the full file; `LEVER_NO_DELTA=1` forces that path.
 - No telemetry. What leaves the machine is the app/repository names sent to GitHub (update checks and source detection) and the download itself. Settings, app list and cache stay in `~/.config/lever` and `~/.local/share/lever`.
 
 ## Status
 
-Early but usable: 43 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG; an SVG-only icon falls back to the generic mark.
+Early but usable: 46 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG; an SVG-only icon falls back to the generic mark.
 
 Checks run in parallel (6 workers over a shared connection pool), so checking 18 apps takes about 3.5 s instead of 21 s. Startup does not scan every installed font: the UI uses the embedded Fira Sans, so when `/usr/share/fonts` has huge directories (Noto CJK is ~300 MB) Lever points fontconfig only at a few Noto files (emoji and symbols, plus CJK under a CJK locale). Without that, the text stack reads the whole font set before the first frame, which on a busy HDD takes tens of seconds.
 

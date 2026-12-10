@@ -129,13 +129,13 @@ pub fn latest_version(rec: &AppRecord) -> Result<String> {
     match parse_source(info).context("formato de update não suportado")? {
         UpdateSource::Gh(src) => latest_tag(&src.owner, &src.repo),
         UpdateSource::Zsync(url) => {
-            let meta = fetch_zsync(&url)?;
+            let control = fetch_control(&url)?;
             if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
-                if got.eq_ignore_ascii_case(&meta.sha1) {
+                if got.eq_ignore_ascii_case(&control.sha1) {
                     return Ok(rec.version.clone());
                 }
             }
-            Ok(meta
+            Ok(control
                 .filename
                 .trim_end_matches(".AppImage")
                 .trim_end_matches(".appimage")
@@ -158,34 +158,58 @@ fn parse_source(info: &str) -> Option<UpdateSource> {
         .map(|url| UpdateSource::Zsync(url.trim().to_string()))
 }
 
-struct ZsyncMeta {
-    file_url: String,
-    sha1: String,
-    filename: String,
-}
-
-fn zsync_header(text: &str, key: &str) -> Option<String> {
-    text.lines()
-        .find_map(|l| l.strip_prefix(key))
-        .map(|v| v.trim().trim_matches('"').to_string())
-}
-
-fn fetch_zsync(url: &str) -> Result<ZsyncMeta> {
-    let mut res = agent().get(url)
+fn fetch_control(url: &str) -> Result<crate::zsync::Control> {
+    let mut res = agent()
+        .get(url)
         .header("User-Agent", "lever/0.1")
         .call()
         .with_context(|| format!("baixar {url}"))?;
-    let control = res.body_mut().read_to_vec()?;
-    let text = String::from_utf8_lossy(&control);
-    let sha1 = zsync_header(&text, "SHA-1:").context(".zsync sem SHA-1")?;
-    let filename = zsync_header(&text, "Filename:").unwrap_or_default();
-    let file_url = zsync_header(&text, "URL:")
-        .unwrap_or_else(|| url.trim_end_matches(".zsync").to_string());
-    Ok(ZsyncMeta {
-        file_url,
-        sha1,
-        filename,
-    })
+    let bytes = res.body_mut().read_to_vec()?;
+    crate::zsync::parse(&bytes, url)
+}
+
+fn delta_enabled() -> bool {
+    std::env::var_os("LEVER_NO_DELTA").is_none()
+}
+
+fn fetch_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+    let mut res = agent()
+        .get(url)
+        .header("User-Agent", "lever/0.1")
+        .header("Range", &format!("bytes={start}-{end}"))
+        .call()
+        .with_context(|| format!("baixar range {start}-{end}"))?;
+    let status = res.status().as_u16();
+    if status != 206 {
+        bail!("servidor ignorou Range (status {status})");
+    }
+    let body = res.body_mut().read_to_vec()?;
+    if body.len() as u64 != end - start + 1 {
+        bail!("range {start}-{end} veio com {} bytes", body.len());
+    }
+    Ok(body)
+}
+
+/// Tenta montar o arquivo novo reaproveitando os blocos do atual.
+fn try_delta(rec: &AppRecord, control: &crate::zsync::Control, tmp: &str) -> Result<()> {
+    let file = fs::File::open(&rec.appimage_path)?;
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    let matched = crate::zsync::match_blocks(&map, control);
+    let reused = matched.reused(control);
+    // Mudança grande: um GET inteiro é mais simples para o servidor e para nós.
+    if reused * 4 < control.length {
+        bail!("pouco reaproveitamento: {reused} de {}", control.length);
+    }
+    let id = rec.id.clone();
+    crate::zsync::apply(
+        control,
+        &map,
+        &matched,
+        std::path::Path::new(tmp),
+        |start, end| fetch_range(&control.url, start, end),
+        |read, total| set_progress(&id, read, Some(total)),
+        cancelled,
+    )
 }
 
 static PROGRESS: OnceLock<Mutex<HashMap<String, (u64, Option<u64>)>>> = OnceLock::new();
@@ -325,6 +349,23 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
         src.owner, src.repo, tag, asset
     );
     let tmp = format!("{}.new", rec.appimage_path);
+    let zsync_name = format!("{asset}.zsync");
+    if delta_enabled() && assets.iter().any(|a| a == &zsync_name) {
+        let zsync_url = format!(
+            "https://github.com/{}/{}/releases/download/{}/{}",
+            src.owner, src.repo, tag, zsync_name
+        );
+        if let Ok(control) = fetch_control(&zsync_url) {
+            if try_delta(rec, &control, &tmp).is_ok()
+                && is_elf(std::path::Path::new(&tmp))
+                && crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() != Some("mismatch")
+            {
+                install_new(rec, &tmp)?;
+                return Ok(Some(tag));
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     if let Err(e) = download_to(&url, &rec.id, std::path::Path::new(&tmp)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -349,32 +390,45 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
 }
 
 fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
-    let meta = fetch_zsync(url)?;
+    let control = fetch_control(url)?;
     if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
-        if got.eq_ignore_ascii_case(&meta.sha1) {
+        if got.eq_ignore_ascii_case(&control.sha1) {
             return Ok(None);
         }
     }
     let tmp = format!("{}.new", rec.appimage_path);
-    if let Err(e) = download_to(&meta.file_url, &rec.id, std::path::Path::new(&tmp)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    let mut delta = false;
+    if delta_enabled() {
+        match try_delta(rec, &control, &tmp) {
+            Ok(()) => delta = true,
+            Err(_) => {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+    if !delta {
+        if let Err(e) = download_to(&control.url, &rec.id, std::path::Path::new(&tmp)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     if !is_elf(std::path::Path::new(&tmp)) {
         let _ = fs::remove_file(&tmp);
         bail!("download não é um AppImage (assinatura ELF ausente)");
     }
-    let got = sha1_file(std::path::Path::new(&tmp))?;
-    if !got.eq_ignore_ascii_case(&meta.sha1) {
-        let _ = fs::remove_file(&tmp);
-        bail!("SHA-1 não confere (esperado {}, obtido {got})", meta.sha1);
+    if !delta {
+        let got = sha1_file(std::path::Path::new(&tmp))?;
+        if !got.eq_ignore_ascii_case(&control.sha1) {
+            let _ = fs::remove_file(&tmp);
+            bail!("SHA-1 não confere (esperado {}, obtido {got})", control.sha1);
+        }
     }
     if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
         let _ = fs::remove_file(&tmp);
         bail!("assinatura do AppImage não confere");
     }
     install_new(rec, &tmp)?;
-    let version = meta
+    let version = control
         .filename
         .trim_end_matches(".AppImage")
         .trim_end_matches(".appimage")

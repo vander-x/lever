@@ -1,6 +1,6 @@
 [package]
 name = "lever-core"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2024"
 description = "Integra AppImages ao desktop e mantém as atualizações"
 license = "MIT"
@@ -10,6 +10,8 @@ authors = ["vander-x <263086809+vander-x@users.noreply.github.com>"]
 anyhow = "1.0.105"
 backhand = { version = "0.25.5", default-features = false, features = ["gzip", "zstd", "error-strings", "xz"] }
 memmap2 = "0.9"
+md4 = "0.11"
+flate2 = "1"
 png = "0.18"
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "crisp", "wayland", "thread-pool", "image-without-codecs", "fira-sans"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
