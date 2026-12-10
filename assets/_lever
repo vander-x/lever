@@ -1,0 +1,5 @@
+#compdef lever
+
+_arguments \
+  '1:command:(integrate open revert list remove pin unpin update update-all inspect check check-all notify import fix-icons fix-desktop contrast dedupe autodetect set-update)' \
+  '*:file:_files'

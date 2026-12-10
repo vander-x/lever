@@ -135,9 +135,18 @@ fn get_bytes(url: &str) -> Result<Vec<u8>> {
 }
 
 /// Última tag de release, lida do HTML (não consome cota da API).
-fn latest_tag(owner: &str, repo: &str) -> Result<String> {
-    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+fn latest_tag(owner: &str, repo: &str, prereleases: bool) -> Result<String> {
+    let url = if prereleases {
+        format!("https://github.com/{owner}/{repo}/releases")
+    } else {
+        format!("https://github.com/{owner}/{repo}/releases/latest")
+    };
     let page = get_text(&url).with_context(|| format!("consultar {url}"))?;
+    first_tag(&page).context("tag não encontrada na página de releases")
+}
+
+/// Primeira tag de release na página (a mais recente, com ou sem pré-release).
+fn first_tag(page: &str) -> Option<String> {
     page.split("/releases/tag/")
         .skip(1)
         .filter_map(|rest| {
@@ -146,7 +155,6 @@ fn latest_tag(owner: &str, repo: &str) -> Result<String> {
         })
         .find(|t| !t.is_empty() && !t.contains('*') && t.len() < 64)
         .map(|t| t.to_string())
-        .context("tag não encontrada na página de releases")
 }
 
 /// Nomes dos assets de uma release (HTML de expanded_assets).
@@ -170,7 +178,11 @@ pub fn latest_version(rec: &AppRecord) -> Result<String> {
         .as_deref()
         .context("app sem informação de atualização")?;
     match parse_source(info).context("formato de update não suportado")? {
-        UpdateSource::Gh(src) => latest_tag(&src.owner, &src.repo),
+        UpdateSource::Gh(src) => latest_tag(
+            &src.owner,
+            &src.repo,
+            crate::settings::Settings::load().include_prereleases,
+        ),
         UpdateSource::Zsync(url) => {
             let control = fetch_control(&url)?;
             if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
@@ -377,7 +389,11 @@ pub fn check_and_update(rec: &AppRecord) -> Result<Option<String>> {
 }
 
 fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
-    let tag = latest_tag(&src.owner, &src.repo)?;
+    let tag = latest_tag(
+        &src.owner,
+        &src.repo,
+        crate::settings::Settings::load().include_prereleases,
+    )?;
     if versions_equal(&tag, &rec.version) {
         return Ok(None);
     }
@@ -750,16 +766,7 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
         .read_to_string()
         .ok()?;
     // o HTML final contém /releases/tag/<tag>
-    let tag = page
-        .split("/releases/tag/")
-        .skip(1)
-        .filter_map(|rest| {
-            rest.split(|c: char| c == '"' || c == '\'' || c == '<' || c == ' ')
-                .next()
-        })
-        .find(|t| !t.is_empty() && !t.contains('*') && t.len() < 64)
-        .unwrap_or("")
-        .to_string();
+    let tag = first_tag(&page).unwrap_or_default();
     if tag.is_empty() {
         return None;
     }
@@ -811,6 +818,15 @@ pub fn auto_detect(id: &str, name: &str) -> Result<Option<GhSource>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primeira_tag_da_pagina() {
+        assert_eq!(
+            first_tag(r#"<a href="/releases/tag/v1.2.3">v1.2.3</a>"#),
+            Some("v1.2.3".into())
+        );
+        assert_eq!(first_tag("<html></html>"), None);
+    }
 
     #[test]
     fn hash_de_release_aceita_com_e_sem_nome() {

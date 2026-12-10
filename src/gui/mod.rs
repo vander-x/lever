@@ -38,6 +38,7 @@ pub struct Item {
     pub new_version: Option<String>,
     pub folder: String,
     pub file: String,
+    pub pinned: bool,
     pub icon: Option<Icon>,
 }
 
@@ -52,15 +53,9 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
     if !path.exists() {
         return None;
     }
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if ext == "svg" {
-        return None;
-    }
+    // SVG e PNG caem no mesmo cache RGBA.
 
-    // PNG: decodifica e reduz uma vez. Reamostrar o ícone original (512px)
+    // PNG/SVG: decodifica e reduz uma vez. Reamostrar o ícone original (512px)
     // a cada frame era o que travava a rolagem no renderer de CPU.
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, image::Handle>>,
@@ -86,6 +81,10 @@ fn load_icon(path: Option<&str>) -> Option<Icon> {
 /// Ícone 72px, em RGBA cru no cache (sem decodificar PNG a cada abertura).
 fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle> {
     use std::hash::{Hash, Hasher};
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     let dir = crate::install::cache_home().join("lever/icons");
     migrate_icon_cache(&dir);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -102,7 +101,11 @@ fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle>
             return Some(image::Handle::from_rgba(w, h, rgba));
         }
     }
-    let (w, h, rgba) = decode_png(path)?;
+    let (w, h, rgba) = if ext == "svg" {
+        decode_svg(path)?
+    } else {
+        decode_png(path)?
+    };
     let (w, h, rgba) = thumb_rgba(w, h, &rgba, 72);
     let _ = std::fs::create_dir_all(&dir);
     let _ = write_thumb(&file, w, h, &rgba);
@@ -126,6 +129,29 @@ fn migrate_icon_cache(dir: &std::path::Path) {
         }
         let _ = std::fs::write(marker, b"");
     });
+}
+
+/// Rasteriza um SVG para RGBA8. Ícones de AppImage são frequentemente SVG-only.
+fn decode_svg(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let data = std::fs::read(path).ok()?;
+    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let (w0, h0) = (size.width(), size.height());
+    if !(w0 > 0.0 && h0 > 0.0) {
+        return None;
+    }
+    // renderiza em 256 px e deixa o thumb reduzir; escala limitada para SVG
+    // com viewBox minúsculo não virar bitmap gigante.
+    let scale = (256.0 / w0.max(h0)).min(8.0);
+    let w = (w0 * scale).ceil().max(1.0) as u32;
+    let h = (h0 * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Some((w, h, pixmap.take_demultiplied()))
 }
 
 /// Decodifica um PNG para RGBA8. Paleta, transparência e 16 bits viram RGBA.
@@ -347,6 +373,7 @@ pub enum Toggle {
     CheckOnStart,
     Notify,
     AutoDetect,
+    Prereleases,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +390,7 @@ pub enum Msg {
     /// Outra instância pediu para trazer a janela para frente.
     FocusWindow,
     ToggleRow(String),
+    TogglePin(String),
     DetectSource(String),
     DetectedSource(String, Option<String>),
     CopyError,
@@ -482,6 +510,7 @@ pub fn load_items() -> Vec<Item> {
                 new_version: None,
                 folder,
                 file,
+                pinned: a.pinned,
                 icon,
             }
         })
@@ -851,6 +880,9 @@ impl App {
                 )
             }
             Msg::Update(id) => {
+                if self.items.iter().any(|i| i.id == id && i.pinned) {
+                    return Task::none();
+                }
                 self.busy = Some(id.clone());
                 self.toast = Some(i18n::tf("updating {}…", &[&id]));
                 // sem isto, um cancelamento anterior deixa a flag ligada e o
@@ -890,7 +922,7 @@ impl App {
                 let pending: Vec<String> = self
                     .items
                     .iter()
-                    .filter(|i| i.new_version.is_some())
+                    .filter(|i| i.new_version.is_some() && !i.pinned)
                     .map(|i| i.id.clone())
                     .collect();
                 let targeted = !pending.is_empty();
@@ -1234,6 +1266,27 @@ impl App {
                     |m| m,
                 )
             }
+            Msg::TogglePin(id) => {
+                let mut st = match crate::state::State::load() {
+                    Ok(s) => s,
+                    Err(e) => return self.notice(format!("{e:#}")),
+                };
+                let pinned = st.get(&id).map(|r| r.pinned).unwrap_or(false);
+                if let Some(rec) = st.get_mut(&id) {
+                    rec.pinned = !pinned;
+                }
+                if let Err(e) = st.save() {
+                    return self.notice(format!("{e:#}"));
+                }
+                self.items = load_items();
+                self.loaded = true;
+                let text = i18n::t(if pinned {
+                    "Version unpinned"
+                } else {
+                    "Version pinned"
+                });
+                self.announce(text, 4200)
+            }
             Msg::ToggleRow(id) => {
                 self.expanded = if self.expanded.as_deref() == Some(id.as_str()) {
                     None
@@ -1326,6 +1379,7 @@ impl App {
                     Toggle::CheckOnStart => self.settings.check_updates_on_start = value,
                     Toggle::Notify => self.settings.notify_updates = value,
                     Toggle::AutoDetect => self.settings.auto_detect_source = value,
+                    Toggle::Prereleases => self.settings.include_prereleases = value,
                 }
                 let _ = crate::save_settings(self.settings.clone());
                 let text = i18n::t("settings saved");
@@ -1786,6 +1840,13 @@ impl App {
                         .on_press(Msg::SourceEdit(item.id.clone()))
                         .padding([6, 10])
                         .style(ui::ghost),
+                )
+                .push(
+                    button(tx(i18n::t(if item.pinned { "Unpin" } else { "Pin" }))
+                        .size(ui::px(12.0)))
+                    .on_press_maybe((!busy).then(|| Msg::TogglePin(item.id.clone())))
+                    .padding([6, 10])
+                    .style(ui::ghost),
                 );
             actions = actions.push(
                 button(tx(i18n::t("Remove")).size(ui::px(12.0)))
@@ -2301,6 +2362,12 @@ impl App {
                     self.settings.auto_detect_source,
                     Toggle::AutoDetect,
                 ),
+                Self::setting_row(
+                    i18n::t("Include pre-releases"),
+                    i18n::t("Also consider beta releases"),
+                    self.settings.include_prereleases,
+                    Toggle::Prereleases,
+                ),
             ],
         );
 
@@ -2417,6 +2484,20 @@ mod tests {
         assert!(none.contains('3'), "{none}");
         assert!(update_summary(&[], 3, &["X: falhou".to_string()], false).contains("X: falhou"));
         assert!(update_summary(&[], 3, &[], true).contains("3"));
+    }
+
+    #[test]
+    fn svg_vira_thumbnail_rgba() {
+        let p = std::env::temp_dir().join(format!("lever-svg-{}.svg", std::process::id()));
+        std::fs::write(
+            &p,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##,
+        )
+        .unwrap();
+        let (w, h, rgba) = decode_svg(&p).expect("SVG decodificado");
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
@@ -2557,6 +2638,7 @@ mod tests {
             new_version: new.map(str::to_string),
             folder: "/tmp".into(),
             file: format!("{id}.AppImage"),
+            pinned: false,
             icon: None,
         }
     }

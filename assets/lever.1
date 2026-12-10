@@ -1,0 +1,87 @@
+.TH LEVER 1 "2026-12-10" "lever 0.2.3" "User Commands"
+.SH NAME
+lever \- integrate AppImages into the desktop and keep them updated
+.SH SYNOPSIS
+.B lever
+.I COMMAND
+.RI [ ARGS ]
+.SH DESCRIPTION
+.B lever
+reads the SquashFS inside a type 2 AppImage, installs its launcher entry and
+icon, keeps the file in the configured folder, and updates it from the release
+the image points at. The GUI is
+.BR lever-gui .
+.SH COMMANDS
+.TP
+.B integrate \fIPATH\fR
+Integrate an AppImage into the application menu.
+.TP
+.B open \fIPATH\fR
+Open (integrate) the given AppImage.
+.TP
+.B revert \fIID\fR
+Go back to the previous version saved as .old.
+.TP
+.B list [--json]
+List integrated AppImages.
+.TP
+.B remove \fIID\fR
+Remove the app, its launcher entry, icon, AppImage and .old backup.
+.TP
+.B pin \fIID\fR
+Stop checking and updating this app.
+.TP
+.B unpin \fIID\fR
+Allow updates again.
+.TP
+.B update \fIID\fR
+Check and apply an update.
+.TP
+.B update-all
+Update every app that has an update source and is not pinned.
+.TP
+.B inspect \fIPATH\fR
+Show an AppImage's metadata without integrating it.
+.TP
+.B check \fIID\fR
+Check the latest version without downloading.
+.TP
+.B check-all
+Check every app without downloading.
+.TP
+.B notify
+Check every app and show a desktop notification when updates exist.
+.TP
+.B import
+Import existing integrations.
+.TP
+.B fix-icons
+Extract missing icons.
+.TP
+.B fix-desktop
+Regenerate .desktop and icons for every app.
+.TP
+.B contrast
+Audit WCAG contrast of every Omarchy theme.
+.TP
+.B dedupe
+Remove duplicate records for the same AppImage.
+.TP
+.B autodetect [--apply]
+Detect update sources on GitHub.
+.TP
+.B set-update \fIID\fR \fIOWNER/REPO\fR [PATTERN]
+Set a GitHub update source manually.
+.SH FILES
+.TP
+.I ~/.config/lever/settings.json
+Settings.
+.TP
+.I ~/.local/share/lever/apps.json
+Integrated app records.
+.TP
+.I ~/.cache/lever/
+Icons, window size and the last check timestamp.
+.SH SEE ALSO
+.BR lever-gui (1),
+.BR appimagetool (1)

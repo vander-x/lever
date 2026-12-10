@@ -98,6 +98,9 @@ pub fn update(id: &str) -> Result<Option<String>> {
         .get(id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    if rec.pinned {
+        anyhow::bail!("{id} está fixado (pin); desafixe para atualizar");
+    }
     let old_version = rec.version.clone();
     let new_version = update::check_and_update(&rec)?;
     if let Some(v) = &new_version {
@@ -206,7 +209,7 @@ where
     let apps: Vec<_> = list()
         .unwrap_or_default()
         .into_iter()
-        .filter(|a| a.update_info.is_some())
+        .filter(|a| a.update_info.is_some() && !a.pinned)
         .collect();
     let total = apps.len();
     let next = AtomicUsize::new(0);
@@ -366,6 +369,7 @@ pub fn import_existing() -> Result<usize> {
             env: Vec::new(),
             signature: None,
             previous_version: None,
+            pinned: false,
         };
         if rec.icon_name.is_empty() {
             rec.icon_name = rec.id.clone();

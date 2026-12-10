@@ -27,6 +27,9 @@ pub struct AppRecord {
     /// Versão que ficou em <path>.old depois de uma atualização.
     #[serde(default)]
     pub previous_version: Option<String>,
+    /// Não atualizar automaticamente nem avisar sobre updates.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

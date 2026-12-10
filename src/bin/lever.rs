@@ -7,6 +7,8 @@ enum Cmd {
     Revert { id: String },
     List { json: bool },
     Remove { id: String },
+    Pin { id: String },
+    Unpin { id: String },
     Update { id: String },
     UpdateAll,
     Inspect { path: PathBuf },
@@ -32,6 +34,8 @@ fn print_help() {
          \x20 revert <ID>          Go back to the previously saved version\n\
          \x20 list [--json]        List integrated AppImages\n\
          \x20 remove <ID>          Remove the app (entry, icon and AppImage)\n\
+         \x20 pin <ID>             Stop updating this app\n\
+         \x20 unpin <ID>           Allow updates again\n\
          \x20 update <ID>          Check and apply an update\n\
          \x20 update-all           Update every app that has an update source\n\
          \x20 inspect <PATH>       Show an AppImage's metadata without integrating\n\
@@ -87,6 +91,12 @@ fn parse_args() -> Result<Cmd> {
         "remove" => Cmd::Remove {
             id: need(0, "o id")?,
         },
+        "pin" => Cmd::Pin {
+            id: need(0, "o id")?,
+        },
+        "unpin" => Cmd::Unpin {
+            id: need(0, "o id")?,
+        },
         "update" => Cmd::Update {
             id: need(0, "o id")?,
         },
@@ -135,6 +145,8 @@ fn parse_args() -> Result<Cmd> {
         | Cmd::Inspect { .. }
         | Cmd::Revert { .. }
         | Cmd::Remove { .. }
+        | Cmd::Pin { .. }
+        | Cmd::Unpin { .. }
         | Cmd::Update { .. }
         | Cmd::Check { .. } => {
             if let Some(extra) = rest.get(1) {
@@ -181,13 +193,31 @@ fn main() -> Result<()> {
             lever_core::remove(&id, false)?;
             println!("removed: {id}");
         }
+        Cmd::Pin { id } => {
+            let mut st = lever_core::state::State::load()?;
+            let rec = st
+                .get_mut(&id)
+                .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+            rec.pinned = true;
+            st.save()?;
+            println!("pinned: {id}");
+        }
+        Cmd::Unpin { id } => {
+            let mut st = lever_core::state::State::load()?;
+            let rec = st
+                .get_mut(&id)
+                .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+            rec.pinned = false;
+            st.save()?;
+            println!("unpinned: {id}");
+        }
         Cmd::Update { id } => match lever_core::update(&id)? {
             Some(v) => println!("updated {id} -> {v}"),
             None => println!("{id} is already up to date"),
         },
         Cmd::UpdateAll => {
             for a in lever_core::list()? {
-                if a.update_info.is_none() {
+                if a.update_info.is_none() || a.pinned {
                     continue;
                 }
                 match lever_core::update(&a.id) {

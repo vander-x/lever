@@ -541,6 +541,26 @@ mod tests {
     }
 
     #[test]
+    fn parser_nao_entra_em_panico_com_lixo() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..300 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = (state >> 32) as usize % 512;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 33) as u8
+                })
+                .collect();
+            let _ = parse(&bytes, "https://x/y.zsync");
+        }
+    }
+
+    #[test]
     fn controle_com_tamanho_absurdo_e_recusado_sem_alocar() {
         let head = concat!(
             "zsync: 0.6.2\nBlocksize: 2048\nLength: 999999999999999\n",

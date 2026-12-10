@@ -19,6 +19,9 @@ pub struct Settings {
     /// Tentar descobrir a fonte de atualização automaticamente (GitHub).
     #[serde(default = "default_true")]
     pub auto_detect_source: bool,
+    /// Considerar releases prévias (beta) ao procurar a última versão.
+    #[serde(default)]
+    pub include_prereleases: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
             check_updates_on_start: false,
             notify_updates: true,
             auto_detect_source: true,
+            include_prereleases: false,
         }
     }
 }

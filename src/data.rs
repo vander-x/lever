@@ -163,6 +163,7 @@ mod tests {
             env: vec![],
             signature: None,
             previous_version: None,
+            pinned: false,
         }
     }
 

@@ -82,6 +82,8 @@ fn pt(key: &str) -> Option<&'static str> {
         "source detected: {}" => "fonte detectada: {}",
         "no GitHub source found" => "nenhuma fonte no GitHub encontrada",
         "Detect source automatically" => "Detectar fonte automaticamente",
+        "Include pre-releases" => "Incluir pré-releases",
+        "Also consider beta releases" => "Considera também versões beta",
         "checked {} ago" => "verificado há {}",
         "just now" => "agora mesmo",
 

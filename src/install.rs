@@ -197,6 +197,7 @@ pub fn integrate(path: &Path, cfg: &Settings) -> Result<AppRecord> {
         env: Vec::new(),
         signature: crate::signature::inspect(&dest),
         previous_version: None,
+        pinned: false,
     })
 }
 
@@ -443,6 +444,7 @@ mod tests {
             env: Vec::new(),
             signature: None,
             previous_version: None,
+            pinned: false,
         };
         super::unintegrate(&rec, true).unwrap();
         assert!(!app.exists(), "AppImage continuou no disco");
