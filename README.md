@@ -33,7 +33,7 @@ install -Dm644 assets/lever.svg ~/.local/share/icons/hicolor/scalable/apps/lever
 
 Arch packaging is pending.
 
-Running the integrated AppImages needs `fuse2` (their runtime mounts itself); the window needs Wayland (it is built Wayland-only, as Omarchy is) and a Vulkan driver. `./scripts/build-release.sh` builds without embedding the builder's home path and fails if one leaks into the binary.
+Running the integrated AppImages needs `fuse2` (their runtime mounts itself); the window needs Wayland (it is built Wayland-only, as Omarchy is) and renders on the CPU through tiny-skia, so it needs no Vulkan driver. `./scripts/build-release.sh` builds without embedding the builder's home path and fails if one leaks into the binary.
 
 ## Usage
 

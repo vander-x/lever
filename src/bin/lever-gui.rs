@@ -39,14 +39,6 @@ fn main() -> iced::Result {
         unsafe { std::env::set_var("LEVER_OPEN", path) };
     }
 
-    // No Wayland o wgpu tenta GLES e trava antes de mapear a janela; com Vulkan
-    // (RADV/ANV) abre normal. Só força quando existe ICD Vulkan instalado.
-    if std::env::var_os("WGPU_BACKEND").is_none()
-        && std::path::Path::new("/usr/share/vulkan/icd.d").exists()
-    {
-        unsafe { std::env::set_var("WGPU_BACKEND", "vulkan") };
-    }
-
     // Antes do iced: o cosmic-text lê todas as fontes do sistema na abertura.
     lever_core::fonts::prepare();
 
