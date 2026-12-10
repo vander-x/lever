@@ -288,14 +288,25 @@ fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
 }
 
 fn install_new(rec: &AppRecord, tmp: &str) -> Result<()> {
+    let result = install_new_inner(rec, tmp);
+    if result.is_err() {
+        // um `.new` de uma instalação que falhou não serve para nada
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn install_new_inner(rec: &AppRecord, tmp: &str) -> Result<()> {
     let old = format!("{}.old", rec.appimage_path);
     let had = std::path::Path::new(&rec.appimage_path).exists();
+    // permissões antes de mover o binário atual: se falhar aqui, o app segue
+    // instalado em vez de ficar só como `.old`.
+    fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))?;
     if had {
         // se o rename falhar aqui, nada foi tocado ainda
         fs::rename(&rec.appimage_path, &old)
             .with_context(|| format!("guardar versão anterior em {old}"))?;
     }
-    fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))?;
     if let Err(e) = fs::rename(tmp, &rec.appimage_path) {
         // devolve o binário antigo: nunca deixar o app sem arquivo
         if had {

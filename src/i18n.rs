@@ -204,6 +204,8 @@ fn pt(key: &str) -> Option<&'static str> {
         "checked: nothing to update" => "verificado: nada para atualizar",
         "checked: 1 update available" => "verificado: 1 atualização disponível",
         "checked: {} updates available" => "verificado: {} atualizações disponíveis",
+        "check failed for {} app(s)" => "falha ao verificar {} app(s)",
+        "{} failed" => "{} falharam",
         "{} updated: {}" => "{} atualizado(s): {}",
         "everything is already up to date" => "tudo já está atualizado",
         "{} app(s) updated" => "{} app(s) atualizado(s)",

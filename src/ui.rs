@@ -1,7 +1,7 @@
 //! Paleta e estilos visuais do Lever, derivados do tema atual do Omarchy.
 
 use iced::widget::{button, checkbox, container, scrollable, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy)]
@@ -461,11 +461,9 @@ pub fn toast(_t: &Theme) -> container::Style {
             width: 1.0,
             radius: radius_panel().into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, 0.35),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
+        // Sem sombra: o tiny-skia só limpa os retângulos de damage e a sombra
+        // desfocada fica pintada fora deles, escurecendo a cada frame.
+        shadow: Shadow::default(),
         text_color: Some(p.text),
         snap: false,
     }

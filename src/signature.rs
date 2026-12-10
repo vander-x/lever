@@ -30,7 +30,14 @@ pub fn inspect(path: &Path) -> Option<String> {
     // O digest cobre o arquivo inteiro com a seção zerada.
     let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     h.update(&data[..start]);
-    h.update(&vec![0u8; size]);
+    // sem `vec![0; size]`: uma seção mentirosa de 1 GB viraria 1 GB de heap
+    let zeros = [0u8; 64 * 1024];
+    let mut left = size;
+    while left > 0 {
+        let n = left.min(zeros.len());
+        h.update(&zeros[..n]);
+        left -= n;
+    }
     h.update(&data[start + size..]);
 
     let digest: String = h

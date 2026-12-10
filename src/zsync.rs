@@ -100,15 +100,29 @@ pub fn parse(bytes: &[u8], base_url: &str) -> Result<Control> {
     if !(1..=4).contains(&rsum_bytes) || !(1..=20).contains(&strong_bytes) {
         bail!("Hash-Lengths fora da faixa: {rsum_bytes},{strong_bytes}");
     }
+    // O cabeçalho vem da rede: sem limites, um Length/Blocksize absurdo
+    // reserva gigabytes antes de qualquer verificação.
+    const MAX_LENGTH: u64 = 16 << 30;
+    const MAX_BLOCKS: u64 = 4_000_000;
+    if length > MAX_LENGTH {
+        bail!(".zsync com Length absurdo: {length}");
+    }
+    if !(1..=1 << 20).contains(&blocksize) {
+        bail!(".zsync com Blocksize fora da faixa: {blocksize}");
+    }
     let sha1 = sha1.context(".zsync sem SHA-1")?;
     if sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("SHA-1 inválido no .zsync");
     }
     let url = resolve_url(base_url, &url.context(".zsync sem URL")?);
 
-    let count = length.div_ceil(blocksize as u64) as usize;
+    let count = length.div_ceil(blocksize as u64);
+    if count > MAX_BLOCKS {
+        bail!(".zsync com blocos demais: {count}");
+    }
+    let count = count as usize;
     let per = (rsum_bytes + strong_bytes) as usize;
-    if table.len() < count * per {
+    if count.checked_mul(per).is_none_or(|need| table.len() < need) {
         bail!(
             "tabela .zsync curta: {} bytes para {count} blocos",
             table.len()
@@ -491,6 +505,20 @@ mod tests {
         assert_eq!(control.length, 16);
         assert_eq!(control.blocks.len(), 2);
         assert_eq!(control.url, "https://x/test.AppImage");
+    }
+
+    #[test]
+    fn controle_com_tamanho_absurdo_e_recusado_sem_alocar() {
+        let head = concat!(
+            "zsync: 0.6.2\nBlocksize: 2048\nLength: 999999999999999\n",
+            "Hash-Lengths: 2,2,5\nURL: x\n",
+            "SHA-1: 0000000000000000000000000000000000000000\n\n"
+        );
+        let err = match parse(head.as_bytes(), "https://x/y.zsync") {
+            Ok(_) => panic!("controle absurdo foi aceito"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("Length"), "{err}");
     }
 
     #[test]

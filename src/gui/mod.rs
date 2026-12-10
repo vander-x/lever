@@ -398,7 +398,7 @@ pub enum Msg {
     },
     Resized(iced::Size),
     CheckAll,
-    Checked(Vec<(String, Option<String>)>, bool),
+    Checked(Vec<(String, Option<String>)>, Vec<String>, bool),
     OpenFolder(String),
     Launch(String),
     SourceEdit(String),
@@ -422,7 +422,7 @@ pub enum Msg {
     /// Aviso que não mexeu na lista: mantém os updates pendentes da verificação.
     Notice(String),
     Fail(String),
-    ClearToast,
+    ClearToast(String),
     Tick,
     ToggleHelp,
     MoveSel(i32),
@@ -629,12 +629,15 @@ fn update_summary(
     parts.join(" — ")
 }
 
-fn toast_task() -> Task<Msg> {
-    toast_task_after(4200)
+fn toast_task(text: String) -> Task<Msg> {
+    toast_task_after(text, 4200)
 }
 
 /// Some notices are long enough to need more than the default four seconds.
-fn toast_task_after(ms: u64) -> Task<Msg> {
+///
+/// O timer carrega o texto: um aviso antigo que dispara atrasado não pode
+/// apagar um aviso novo que tomou o lugar dele.
+fn toast_task_after(text: String, ms: u64) -> Task<Msg> {
     Task::perform(
         async move {
             // timer em thread própria: dormir dentro da future ocupava uma
@@ -645,7 +648,7 @@ fn toast_task_after(ms: u64) -> Task<Msg> {
                 let _ = tx.send(());
             });
             let _ = rx.await;
-            Msg::ClearToast
+            Msg::ClearToast(text)
         },
         |m| m,
     )
@@ -734,20 +737,20 @@ impl App {
     }
 
     fn say(&mut self, msg: String) -> Task<Msg> {
-        self.toast = Some(msg);
+        self.toast = Some(msg.clone());
         self.busy = None;
         self.items = load_items();
         self.loaded = true;
         self.confirm = None;
-        toast_task()
+        toast_task(msg)
     }
 
     /// Aviso que não mexeu na lista: recarregar aqui apagaria os `new_version`
     /// que a verificação marcou, e o botão voltaria a "Verificar" sem motivo.
     fn notice(&mut self, msg: String) -> Task<Msg> {
-        self.toast = Some(msg);
+        self.toast = Some(msg.clone());
         self.busy = None;
-        toast_task()
+        toast_task(msg)
     }
 
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -846,6 +849,9 @@ impl App {
             Msg::Update(id) => {
                 self.busy = Some(id.clone());
                 self.toast = Some(i18n::tf("updating {}…", &[&id]));
+                // sem isto, um cancelamento anterior deixa a flag ligada e o
+                // próximo update de linha aborta no primeiro bloco.
+                crate::update::reset_cancel();
                 Task::perform(
                     async move {
                         match crate::update(&id) {
@@ -970,9 +976,10 @@ impl App {
                         }
                     }
                 }
-                self.toast = Some(update_summary(&updated, checked, &errors, cancelled));
+                let summary = update_summary(&updated, checked, &errors, cancelled);
+                self.toast = Some(summary.clone());
                 // o resumo pode ter várias linhas: fica mais tempo que um aviso comum
-                toast_task_after(7000)
+                toast_task_after(summary, 7000)
             }
             Msg::CheckAll
                 if self.busy.is_some() || self.confirm.is_some() || self.pending.is_some() =>
@@ -992,13 +999,17 @@ impl App {
                         .collect();
                     let total = apps.len();
                     let next = std::sync::atomic::AtomicUsize::new(0);
+                    let done = std::sync::atomic::AtomicUsize::new(0);
                     let out = std::sync::Mutex::new(Vec::new());
+                    let errors = std::sync::Mutex::new(Vec::new());
                     let workers = total.min(6);
                     std::thread::scope(|scope| {
                         for _ in 0..workers {
                             let mut worker_tx = tx.clone();
                             let next = &next;
+                            let done = &done;
                             let out = &out;
+                            let errors = &errors;
                             let apps = &apps;
                             scope.spawn(move || loop {
                                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1007,7 +1018,7 @@ impl App {
                                     break;
                                 }
                                 let _ = worker_tx.try_send(Msg::CheckProgress {
-                                    done: i,
+                                    done: done.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                                     total,
                                     name: a.name.clone(),
                                 });
@@ -1016,13 +1027,20 @@ impl App {
                                         out.lock().unwrap().push((a.id.clone(), Some(latest)))
                                     }
                                     Ok(_) => out.lock().unwrap().push((a.id.clone(), None)),
-                                    Err(_) => {}
+                                    Err(e) => {
+                                        errors.lock().unwrap().push(format!("{}: {e:#}", a.name))
+                                    }
                                 }
                             });
                         }
                     });
                     let out = out.into_inner().unwrap_or_default();
-                    let _ = tx.try_send(Msg::Checked(out, crate::update::cancelled()));
+                    let errors = errors.into_inner().unwrap_or_default();
+                    let _ = tx.try_send(Msg::Checked(
+                        out,
+                        errors,
+                        crate::update::cancelled(),
+                    ));
                 });
                 Task::stream(rx)
             }
@@ -1047,20 +1065,24 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::Checked(list, cancelled) => {
+            Msg::Checked(list, errors, cancelled) => {
                 let n = list.iter().filter(|(_, v)| v.is_some()).count();
                 for (id, ver) in &list {
                     if let Some(item) = self.items.iter_mut().find(|i| &i.id == id) {
                         item.new_version = ver.clone();
                     }
                 }
-                stamp_last_check();
+                // Uma verificação cancelada ou que falhou em tudo não pode
+                // segurar a próxima tentativa por 10 minutos.
+                if !cancelled && !(list.is_empty() && !errors.is_empty()) {
+                    stamp_last_check();
+                }
                 // não recarrega os itens aqui: isso apagaria os new_version marcados
                 self.busy = None;
                 self.loaded = true;
-                self.toast = Some(if cancelled {
+                let mut summary = if cancelled {
                     i18n::t("check cancelled").into()
-                } else if list.is_empty() {
+                } else if list.is_empty() && errors.is_empty() {
                     i18n::t("no app has an update source — use \"Source\"").into()
                 } else if n == 0 {
                     i18n::t("checked: nothing to update").into()
@@ -1068,8 +1090,20 @@ impl App {
                     i18n::t("checked: 1 update available").into()
                 } else {
                     i18n::tf("checked: {} updates available", &[&n.to_string()])
-                });
-                toast_task()
+                };
+                if !errors.is_empty() {
+                    if list.is_empty() && !cancelled {
+                        summary =
+                            i18n::tf("check failed for {} app(s)", &[&errors.len().to_string()]);
+                    } else {
+                        summary.push_str(" · ");
+                        summary.push_str(&i18n::tf("{} failed", &[&errors.len().to_string()]));
+                    }
+                    // o detalhe fica na barra de erro, com Copiar
+                    self.error = Some(errors.join("\n"));
+                }
+                self.toast = Some(summary.clone());
+                toast_task(summary)
             }
             Msg::SourceEdit(id) => {
                 self.expanded = None;
@@ -1248,8 +1282,9 @@ impl App {
             Msg::DetectedSource(id, Some(repo)) => {
                 self.busy = None;
                 let task = self.update(Msg::SourceEdit(id));
-                self.toast = Some(i18n::tf("source detected: {}", &[&repo]));
-                Task::batch([task, toast_task()])
+                let text = i18n::tf("source detected: {}", &[&repo]);
+                self.toast = Some(text.clone());
+                Task::batch([task, toast_task(text)])
             }
             Msg::DetectedSource(_, None) => {
                 self.busy = None;
@@ -1304,20 +1339,26 @@ impl App {
                     Toggle::AutoDetect => self.settings.auto_detect_source = value,
                 }
                 let _ = crate::save_settings(self.settings.clone());
-                self.toast = Some(i18n::t("settings saved").into());
-                toast_task()
+                let text = i18n::t("settings saved");
+                self.toast = Some(text.clone());
+                toast_task(text)
             }
             Msg::Updated { id, version } => {
                 self.updated.insert(id.clone());
+                self.busy = None;
                 self.items = load_items();
                 self.loaded = true;
-                self.toast = Some(i18n::tf("{} updated to {}", &[&id, &version]));
-                toast_task()
+                let text = i18n::tf("{} updated to {}", &[&id, &version]);
+                self.toast = Some(text.clone());
+                toast_task(text)
             }
             Msg::Toast(t) => self.say(t),
             Msg::Notice(t) => self.notice(t),
             Msg::Fail(e) => {
                 self.busy = None;
+                // o aviso de progresso ("integrando…", "atualizando…") não pode
+                // ficar na tela para sempre depois do erro
+                self.toast = None;
                 self.error = Some(e);
                 Task::none()
             }
@@ -1328,12 +1369,16 @@ impl App {
             Msg::CopyError => {
                 if let Some(e) = self.error.clone() {
                     copy_to_clipboard(&e);
-                    self.toast = Some(i18n::t("error copied"));
+                    let text = i18n::t("error copied");
+                    self.toast = Some(text.clone());
+                    return toast_task(text);
                 }
-                toast_task()
+                Task::none()
             }
-            Msg::ClearToast => {
-                self.toast = None;
+            Msg::ClearToast(text) => {
+                if self.toast.as_deref() == Some(text.as_str()) {
+                    self.toast = None;
+                }
                 Task::none()
             }
             Msg::Tick => {
@@ -1405,11 +1450,26 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
-        let body = self.view_body();
-        match &self.error {
-            Some(e) => column![body, self.error_bar(e)].into(),
-            None => body,
+        let mut layout = column![self.view_body()];
+        if let Some(t) = &self.toast {
+            layout = layout.push(self.toast_bar(t));
         }
+        if let Some(e) = &self.error {
+            layout = layout.push(self.error_bar(e));
+        }
+        layout.into()
+    }
+
+    /// Barra de aviso comum a todas as telas (lista, ajustes, confirmações).
+    /// Antes ela só existia no rodapé da lista, então "ajustes salvos" e
+    /// "fonte detectada" nunca apareciam.
+    fn toast_bar<'a>(&self, text: &'a str) -> Element<'a, Msg> {
+        let p = ui::pal();
+        container(tx(text).size(ui::px(13.0)).color(p.text))
+            .padding([9, 14])
+            .width(Length::Fill)
+            .style(ui::toast)
+            .into()
     }
 
     fn view_body(&self) -> Element<'_, Msg> {
@@ -1546,7 +1606,11 @@ impl App {
         if prev.is_some() {
             launch_row = launch_row.push(
                 button(tx(i18n::t("Revert")).size(ui::px(13.0)))
-                    .on_press(Msg::Revert(id.clone()))
+                    .on_press_maybe(
+                        self.busy
+                            .is_none()
+                            .then(|| Msg::Revert(id.clone())),
+                    )
                     .padding([9, 14])
                     .style(ui::danger),
             );
@@ -2074,22 +2138,16 @@ impl App {
                 .into()
         };
 
-        let footer: Element<'_, Msg> = match &self.toast {
-            Some(t) => container(tx(t).size(ui::px(13.0)).color(p.text))
-                .padding([9, 14])
-                .style(ui::toast)
-                .into(),
-            None => container(
-                tx(if self.items.is_empty() {
-                    i18n::t("Drag an .AppImage here to integrate.")
-                } else {
-                    i18n::t("Esc closes settings · drag an .AppImage to integrate")
-                })
-                .size(ui::px(12.0))
-                .color(p.text_dim),
-            )
-            .into(),
-        };
+        let footer: Element<'_, Msg> = container(
+            tx(if self.items.is_empty() {
+                i18n::t("Drag an .AppImage here to integrate.")
+            } else {
+                i18n::t("Esc closes settings · drag an .AppImage to integrate")
+            })
+            .size(ui::px(12.0))
+            .color(p.text_dim),
+        )
+        .into();
 
         container(
             column![
@@ -2378,8 +2436,34 @@ mod tests {
     }
 
     #[test]
-    fn menu_de_linha_e_barra_de_erro_renderizam() {
+    fn timer_de_aviso_antigo_nao_apaga_o_aviso_novo() {
         let mut app = App::default();
+        app.toast = Some("novo".into());
+        let _ = app.update(Msg::ClearToast("velho".into()));
+        assert_eq!(app.toast.as_deref(), Some("novo"));
+        let _ = app.update(Msg::ClearToast("novo".into()));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn update_de_linha_encerra_o_estado_ocupado_e_erro_limpa_o_aviso() {
+        let mut app = App::default();
+        app.busy = Some("x".into());
+        app.toast = Some("atualizando…".into());
+        let _ = app.update(Msg::Updated {
+            id: "x".into(),
+            version: "1".into(),
+        });
+        assert!(app.busy.is_none(), "Cancelar ficou preso depois do update");
+
+        app.toast = Some("integrando…".into());
+        let _ = app.update(Msg::Fail("falhou".into()));
+        assert!(app.toast.is_none(), "aviso de progresso sobreviveu ao erro");
+        assert!(app.error.is_some());
+    }
+
+    #[test]
+    fn menu_de_linha_e_barra_de_erro_renderizam() {        let mut app = App::default();
         app.loaded = true;
         app.expanded = Some("x".into());
         let _ = app.view();
