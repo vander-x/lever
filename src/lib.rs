@@ -190,6 +190,14 @@ pub fn check(id: &str) -> Result<(String, String)> {
 
 /// Remove backups `.old` mais antigos que `days` (0 = nunca). Devolve quantos
 /// saíram. O revert deixa de funcionar depois do prazo, por desenho.
+fn old_backups() -> Vec<String> {
+    list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| format!("{}.old", r.appimage_path))
+        .collect()
+}
+
 pub fn prune_old(days: u64) -> usize {
     use std::time::{Duration, SystemTime};
     if days == 0 {
@@ -198,18 +206,24 @@ pub fn prune_old(days: u64) -> usize {
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
         return 0;
     };
-    let mut removed = 0;
-    for rec in list().unwrap_or_default() {
-        let old = format!("{}.old", rec.appimage_path);
-        let stale = std::fs::metadata(&old)
-            .and_then(|m| m.modified())
-            .map(|m| m < cutoff)
-            .unwrap_or(false);
-        if stale && std::fs::remove_file(&old).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    old_backups()
+        .into_iter()
+        .filter(|old| {
+            std::fs::metadata(old)
+                .and_then(|m| m.modified())
+                .map(|m| m < cutoff)
+                .unwrap_or(false)
+                && std::fs::remove_file(old).is_ok()
+        })
+        .count()
+}
+
+/// Apaga todos os `.old` agora, sem esperar o prazo de retenção.
+pub fn remove_all_old() -> usize {
+    old_backups()
+        .into_iter()
+        .filter(|old| std::fs::remove_file(old).is_ok())
+        .count()
 }
 
 /// Um app verificado, com a versão nova quando há atualização.

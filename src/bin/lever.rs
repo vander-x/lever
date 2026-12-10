@@ -9,7 +9,7 @@ enum Cmd {
     Remove { id: String },
     Pin { id: String },
     Unpin { id: String },
-    Prune { days: u64 },
+    Prune { days: Option<u64> },
     Update { id: String },
     UpdateAll,
     Inspect { path: PathBuf },
@@ -103,8 +103,7 @@ fn parse_args() -> Result<Cmd> {
             days: rest
                 .first()
                 .map(|d| d.parse::<u64>().context("dias inválidos"))
-                .transpose()?
-                .unwrap_or(30),
+                .transpose()?,
         },
         "update" => Cmd::Update {
             id: need(0, "o id")?,
@@ -222,6 +221,9 @@ fn main() -> Result<()> {
             println!("unpinned: {id}");
         }
         Cmd::Prune { days } => {
+            let days = days.unwrap_or_else(|| {
+                lever_core::settings::Settings::load().keep_old_days
+            });
             let n = lever_core::prune_old(days);
             println!("removed {n} old backup(s)");
         }

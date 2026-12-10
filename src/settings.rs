@@ -22,6 +22,9 @@ pub struct Settings {
     /// Considerar releases prévias (beta) ao procurar a última versão.
     #[serde(default)]
     pub include_prereleases: bool,
+    /// Dias antes de apagar o `.old` (0 = nunca).
+    #[serde(default = "default_keep_days")]
+    pub keep_old_days: u64,
 }
 
 impl Default for Settings {
@@ -34,7 +37,25 @@ impl Default for Settings {
             notify_updates: true,
             auto_detect_source: true,
             include_prereleases: false,
+            keep_old_days: 30,
         }
+    }
+}
+
+fn default_keep_days() -> u64 {
+    30
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_antigas_ganham_30_dias_de_backup() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("keep_old_days");
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.keep_old_days, 30);
     }
 }
 

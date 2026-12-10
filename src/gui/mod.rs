@@ -285,6 +285,7 @@ pub struct App {
     pending: Option<PathBuf>,
     help: bool,
     selected: Option<usize>,
+    old_days_input: String,
     pub settings: Settings,
 }
 
@@ -321,10 +322,11 @@ fn short_path(path: &std::path::Path) -> String {
 impl App {
     /// Estado vazio: a janela pode aparecer antes de ler o estado e os ícones.
     fn base() -> Self {
+        let settings = Settings::load();
         Self {
             items: Vec::new(),
             loaded: false,
-            boot_check: Settings::load().check_updates_on_start,
+            boot_check: settings.check_updates_on_start,
             filter: std::env::var("LEVER_START_FILTER").unwrap_or_default(),
             busy: None,
             toast: None,
@@ -353,7 +355,8 @@ impl App {
             pending: std::env::var_os("LEVER_OPEN").map(PathBuf::from),
             help: false,
             selected: None,
-            settings: Settings::load(),
+            old_days_input: settings.keep_old_days.to_string(),
+            settings,
         }
     }
 }
@@ -391,6 +394,8 @@ pub enum Msg {
     FocusWindow,
     ToggleRow(String),
     TogglePin(String),
+    OldDays(String),
+    DeleteBackups,
     DetectSource(String),
     DetectedSource(String, Option<String>),
     CopyError,
@@ -757,12 +762,13 @@ impl App {
         // enquanto os ícones são gerados. O import de integrações antigas roda
         // depois e só força outra leitura se adicionou algo.
         let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
+        let keep_old = app.settings.keep_old_days;
         std::thread::spawn(move || {
             let _ = tx.try_send(Msg::Loaded(load_items()));
             let imported = crate::import_existing_if_changed().unwrap_or(0);
             let _ = tx.try_send(Msg::Imported(imported));
-            // backups de mais de 30 dias só ocupam disco; o revert recente fica
-            let _ = crate::prune_old(30);
+            // backups além do prazo configurado só ocupam disco
+            let _ = crate::prune_old(keep_old);
             let _ = tx.try_send(Msg::HandlerState(crate::install::handler_is_default()));
         });
         (app, Task::stream(rx))
@@ -1267,6 +1273,26 @@ impl App {
                         }
                     },
                     |m| m,
+                )
+            }
+            Msg::OldDays(value) => {
+                let digits: String = value
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(4)
+                    .collect();
+                self.old_days_input = digits.clone();
+                if let Ok(days) = digits.parse::<u64>() {
+                    self.settings.keep_old_days = days.min(3650);
+                    let _ = crate::save_settings(self.settings.clone());
+                }
+                Task::none()
+            }
+            Msg::DeleteBackups => {
+                let n = crate::remove_all_old();
+                self.announce(
+                    i18n::tf("{} backup(s) deleted", &[&n.to_string()]),
+                    4200,
                 )
             }
             Msg::TogglePin(id) => {
@@ -2344,6 +2370,34 @@ impl App {
             ],
         );
 
+        let backups = Self::section(
+            i18n::t("BACKUPS"),
+            vec![
+                row![
+                    column![
+                        tx(i18n::t("Keep old versions")).size(ui::px(14.0)).color(p.text),
+                        tx(i18n::t("Days before .old is deleted (0 = never)"))
+                            .size(ui::px(12.0))
+                            .color(p.text_dim),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    text_input("30", &self.old_days_input)
+                        .on_input(Msg::OldDays)
+                        .width(Length::Fixed(84.0))
+                        .padding([6, 8])
+                        .style(ui::input),
+                    button(tx(i18n::t("Delete backups now")).size(ui::px(12.0)))
+                        .on_press(Msg::DeleteBackups)
+                        .padding([6, 10])
+                        .style(ui::danger),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+            ],
+        );
+
         let atualizacoes = Self::section(
             i18n::t("UPDATES"),
             vec![
@@ -2379,7 +2433,7 @@ impl App {
                 header,
                 rule::horizontal(1),
                 scrollable(
-                    column![integracao, integracao_extra, atualizacoes]
+                    column![integracao, integracao_extra, backups, atualizacoes]
                         .spacing(14)
                         .padding([6, 0])
                 )

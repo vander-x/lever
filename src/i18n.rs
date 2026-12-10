@@ -83,6 +83,13 @@ fn pt(key: &str) -> Option<&'static str> {
         "no GitHub source found" => "nenhuma fonte no GitHub encontrada",
         "Detect source automatically" => "Detectar fonte automaticamente",
         "Include pre-releases" => "Incluir pré-releases",
+        "BACKUPS" => "BACKUPS",
+        "Keep old versions" => "Manter versões antigas",
+        "Days before .old is deleted (0 = never)" => {
+            "Dias antes de apagar o .old (0 = nunca)"
+        }
+        "Delete backups now" => "Excluir backups agora",
+        "{} backup(s) deleted" => "{} backup(s) excluído(s)",
         "Also consider beta releases" => "Considera também versões beta",
         "checked {} ago" => "verificado há {}",
         "just now" => "agora mesmo",
