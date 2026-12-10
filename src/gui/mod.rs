@@ -1571,9 +1571,10 @@ impl App {
         let env_hint = i18n::t("e.g. MANGOHUD=1");
         let sig = self.opt_sig.clone();
         let sig_label = match sig.as_deref() {
-            Some("sha256-ok") | Some("pgp-ok") => i18n::t("Signature verified"),
-            Some("mismatch") => i18n::t("Signature mismatch"),
-            Some("unverified") => i18n::t("Signature not verifiable"),
+            Some("sha256-ok") => i18n::t("Hash matches (integrity)"),
+            Some("pgp-ok") => i18n::t("PGP signature verified"),
+            Some("mismatch") => i18n::t("Hash or signature mismatch"),
+            Some("unverified") => i18n::t("Signature present, not verified"),
             _ => i18n::t("No embedded signature"),
         };
         let sig_color = if sig.as_deref() == Some("mismatch") { p.danger } else { p.text_dim };

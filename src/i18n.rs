@@ -102,9 +102,10 @@ fn pt(key: &str) -> Option<&'static str> {
         "Options" => "Opções",
         "App options" => "Opções do app",
         "Launch arguments" => "Argumentos de execução",
-        "Signature verified" => "Assinatura verificada",
-        "Signature mismatch" => "Assinatura não confere",
-        "Signature not verifiable" => "Assinatura não verificável (chave ausente)",
+        "Hash matches (integrity)" => "Hash confere (integridade)",
+        "PGP signature verified" => "Assinatura PGP verificada",
+        "Hash or signature mismatch" => "Hash ou assinatura não confere",
+        "Signature present, not verified" => "Assinatura presente, não verificada",
         "No embedded signature" => "Sem assinatura embutida",
         "e.g. --no-sandbox --enable-features=WaylandWindowDecorations" => {
             "ex.: --no-sandbox --enable-features=WaylandWindowDecorations"
@@ -203,6 +204,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "checked: nothing to update" => "verificado: nada para atualizar",
         "checked: 1 update available" => "verificado: 1 atualização disponível",
         "checked: {} updates available" => "verificado: {} atualizações disponíveis",
+        "Lever: {} AppImage(s) with updates" => "Lever: {} AppImage(s) com atualização",
         "check failed for {} app(s)" => "falha ao verificar {} app(s)",
         "{} failed" => "{} falharam",
         "{} updated: {}" => "{} atualizado(s): {}",

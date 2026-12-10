@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// Remove o download em andamento em qualquer saída. Depois de `install_new`
 /// o arquivo já foi movido, então o Drop vira no-op.
@@ -83,24 +84,60 @@ pub fn versions_equal(a: &str, b: &str) -> bool {
 }
 
 /// Um agente só para todas as chamadas: reusa conexão e TLS entre os apps.
+const UA: &str = concat!("lever/", env!("CARGO_PKG_VERSION"));
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
+        // Sem timeout, uma conexão estacionada prendia o update para sempre.
+        // 30 s sem tráfego aborta; o download inteiro não tem prazo global.
         let config = ureq::Agent::config_builder()
             .max_idle_connections_per_host(6)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
             .build();
         ureq::Agent::new_with_config(config)
     })
 }
 
+/// GET de texto com 3 tentativas e backoff curto (metadados só).
+fn get_text(url: &str) -> Result<String> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match agent().get(url).header("User-Agent", UA).call() {
+            Ok(mut res) => return Ok(res.body_mut().read_to_string()?),
+            Err(e) => {
+                last = Some(e.into());
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("falha ao baixar {url}")))
+}
+
+fn get_bytes(url: &str) -> Result<Vec<u8>> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match agent().get(url).header("User-Agent", UA).call() {
+            Ok(mut res) => return Ok(res.body_mut().read_to_vec()?),
+            Err(e) => {
+                last = Some(e.into());
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("falha ao baixar {url}")))
+}
+
 /// Última tag de release, lida do HTML (não consome cota da API).
 fn latest_tag(owner: &str, repo: &str) -> Result<String> {
     let url = format!("https://github.com/{owner}/{repo}/releases/latest");
-    let mut res = agent().get(&url)
-        .header("User-Agent", "lever/0.1")
-        .call()
-        .with_context(|| format!("consultar {url}"))?;
-    let page = res.body_mut().read_to_string()?;
+    let page = get_text(&url).with_context(|| format!("consultar {url}"))?;
     page.split("/releases/tag/")
         .skip(1)
         .filter_map(|rest| {
@@ -115,11 +152,7 @@ fn latest_tag(owner: &str, repo: &str) -> Result<String> {
 /// Nomes dos assets de uma release (HTML de expanded_assets).
 fn list_assets(owner: &str, repo: &str, tag: &str) -> Result<Vec<String>> {
     let url = format!("https://github.com/{owner}/{repo}/releases/expanded_assets/{tag}");
-    let mut res = agent().get(&url)
-        .header("User-Agent", "lever/0.1")
-        .call()
-        .with_context(|| format!("listar assets: {url}"))?;
-    let html = res.body_mut().read_to_string()?;
+    let html = get_text(&url).with_context(|| format!("listar assets: {url}"))?;
     Ok(html
         .split("/releases/download/")
         .skip(1)
@@ -164,17 +197,17 @@ fn parse_source(info: &str) -> Option<UpdateSource> {
     if let Some(gh) = parse_update_info(info) {
         return Some(UpdateSource::Gh(gh));
     }
+    // Qualquer host (GitLab, Codeberg, servidor próprio) que publique um
+    // `.zsync` pode ser usado diretamente, sem um formato por forge.
+    if info.starts_with("http://") || info.starts_with("https://") {
+        return Some(UpdateSource::Zsync(info.trim().to_string()));
+    }
     info.strip_prefix("zsync|")
         .map(|url| UpdateSource::Zsync(url.trim().to_string()))
 }
 
 fn fetch_control(url: &str) -> Result<crate::zsync::Control> {
-    let mut res = agent()
-        .get(url)
-        .header("User-Agent", "lever/0.1")
-        .call()
-        .with_context(|| format!("baixar {url}"))?;
-    let bytes = res.body_mut().read_to_vec()?;
+    let bytes = get_bytes(url).with_context(|| format!("baixar {url}"))?;
     crate::zsync::parse(&bytes, url)
 }
 
@@ -185,7 +218,7 @@ fn delta_enabled() -> bool {
 fn fetch_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
     let mut res = agent()
         .get(url)
-        .header("User-Agent", "lever/0.1")
+        .header("User-Agent", UA)
         .header("Range", &format!("bytes={start}-{end}"))
         .call()
         .with_context(|| format!("baixar range {start}-{end}"))?;
@@ -264,7 +297,7 @@ fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
     use std::io::{Read, Write};
 
     let res = agent().get(url)
-        .header("User-Agent", "lever/0.1")
+        .header("User-Agent", UA)
         .call()
         .with_context(|| format!("baixar {url}"))?;
     let body = res.into_body();
@@ -450,6 +483,42 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
 }
 
 /// SHA-1 em hex (zsync usa SHA-1 no cabeçalho).
+/// SHA-256 em hex, lido em blocos.
+fn sha256_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Procura o hash do asset num `.sha256`/`SHA256SUMS` (com ou sem nome do arquivo).
+fn hash_from_sums(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let hash = it.next()?;
+        let file = it.next().unwrap_or("").trim_start_matches('*');
+        if hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+            && (file.is_empty() || file == asset || file.ends_with(&format!("/{asset}")))
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 /// SHA-1 lido em blocos: não carrega o AppImage inteiro na memória.
 fn sha1_file(path: &std::path::Path) -> Result<String> {
     use std::io::Read;
@@ -513,16 +582,34 @@ fn verify_download(
         let url = format!(
             "https://github.com/{owner}/{repo}/releases/download/{tag}/{zsync}"
         );
-        let mut res = agent().get(&url)
-            .header("User-Agent", "lever/0.1")
-            .call()
-            .with_context(|| format!("baixar {url}"))?;
-        let z = res.body_mut().read_to_vec()?;
+        let z = get_bytes(&url).with_context(|| format!("baixar {url}"))?;
         let want = zsync_sha1(&z).context(".zsync sem SHA-1 no cabeçalho")?;
         let got = sha1_file(path)?;
         if !got.eq_ignore_ascii_case(&want) {
             bail!("SHA-1 do download não confere (esperado {want}, obtido {got})");
         }
+        return Ok(());
+    }
+
+    // Sem .zsync, usa o hash que o release publicar (quando publicar).
+    for name in [
+        format!("{asset}.sha256"),
+        format!("{asset}.sha256sum"),
+        "SHA256SUMS".to_string(),
+        "sha256sums.txt".to_string(),
+    ] {
+        if !assets.iter().any(|a| a == &name) {
+            continue;
+        }
+        let url = format!("https://github.com/{owner}/{repo}/releases/download/{tag}/{name}");
+        let text = get_text(&url).with_context(|| format!("baixar {url}"))?;
+        let want = hash_from_sums(&text, asset)
+            .with_context(|| format!("{name} não tem hash para {asset}"))?;
+        let got = sha256_file(path)?;
+        if !got.eq_ignore_ascii_case(&want) {
+            bail!("SHA-256 do download não confere (esperado {want}, obtido {got})");
+        }
+        return Ok(());
     }
     Ok(())
 }
@@ -603,7 +690,7 @@ fn urlencode(s: &str) -> String {
 }
 
 fn gh_get(url: &str) -> Result<String> {
-    let mut req = agent().get(url).header("User-Agent", "lever/0.1");
+    let mut req = agent().get(url).header("User-Agent", UA);
     if let Ok(token) = std::env::var("GITHUB_TOKEN") {
         if !token.is_empty() {
             req = req.header("Authorization", &format!("Bearer {token}"));
@@ -656,7 +743,7 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
     }
     let latest = format!("https://github.com/{repo}/releases/latest");
     let page = agent().get(&latest)
-        .header("User-Agent", "lever/0.1")
+        .header("User-Agent", UA)
         .call()
         .ok()?
         .body_mut()
@@ -677,7 +764,7 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
         return None;
     }
     let html = agent().get(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))
-        .header("User-Agent", "lever/0.1")
+        .header("User-Agent", UA)
         .call()
         .ok()?
         .body_mut()
@@ -726,8 +813,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_gh_info() {
-        let s = parse_update_info(
+    fn hash_de_release_aceita_com_e_sem_nome() {
+        let asset = "foo.AppImage";
+        let h = "a".repeat(64);
+        assert_eq!(
+            hash_from_sums(&format!("{h}  {asset}\n"), asset),
+            Some(h.clone())
+        );
+        assert_eq!(hash_from_sums(&format!("{h}\n"), asset), Some(h.clone()));
+        assert_eq!(
+            hash_from_sums(&format!("{h}  dir/{asset}\n"), asset),
+            Some(h.clone())
+        );
+        assert_eq!(hash_from_sums(&format!("{h}  other.AppImage\n"), asset), None);
+    }
+
+    #[test]
+    fn fonte_zsync_aceita_url_direta() {
+        match parse_source("https://gitlab.com/x/y/-/releases/v1/app.zsync") {
+            Some(UpdateSource::Zsync(url)) => assert!(url.ends_with(".zsync")),
+            _ => panic!("URL direta não foi aceita"),
+        }
+    }
+
+    #[test]
+    fn parses_gh_info() {        let s = parse_update_info(
             "gh-releases-zsync|storytold|anicraft|latest|anicraft-*.AppImage.zsync",
         )
         .unwrap();

@@ -12,6 +12,7 @@ enum Cmd {
     Inspect { path: PathBuf },
     Check { id: String },
     CheckAll,
+    Notify,
     Import,
     FixIcons,
     FixDesktop,
@@ -36,6 +37,7 @@ fn print_help() {
          \x20 inspect <PATH>       Show an AppImage's metadata without integrating\n\
          \x20 check <ID>           Check the latest version without downloading\n\
          \x20 check-all            Check every app (no download)\n\
+         \x20 notify               Check and show a desktop notification\n\
          \x20 import               Import existing integrations\n\
          \x20 fix-icons            Extract missing icons\n\
          \x20 fix-desktop          Regenerate .desktop/icons for every app\n\
@@ -96,6 +98,7 @@ fn parse_args() -> Result<Cmd> {
             id: need(0, "o id")?,
         },
         "check-all" => Cmd::CheckAll,
+        "notify" => Cmd::Notify,
         "import" => Cmd::Import,
         "fix-icons" => Cmd::FixIcons,
         "fix-desktop" => Cmd::FixDesktop,
@@ -267,6 +270,37 @@ fn main() -> Result<()> {
             }
             println!("{n} .desktop(s) regenerated");
         }
+        Cmd::Notify => {
+            let settings = lever_core::settings::Settings::load();
+            if !settings.notify_updates {
+                return Ok(());
+            }
+            let outcome = lever_core::check_all(6, |_, _, _| {});
+            let mut lines = Vec::new();
+            for hit in outcome.results {
+                if let Some(latest) = hit.latest {
+                    lines.push(format!("{} {} -> {}", hit.name, hit.cur, latest));
+                }
+            }
+            if lines.is_empty() {
+                return Ok(());
+            }
+            let title = lever_core::i18n::tf(
+                "Lever: {} AppImage(s) with updates",
+                &[&lines.len().to_string()],
+            );
+            let body = lines.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
+            let sent = std::process::Command::new("omarchy-notification-send")
+                .args(["--app-name", "Lever", "-g", "󰚰", &title, &body])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !sent {
+                for line in &lines {
+                    println!("update available: {line}");
+                }
+            }
+        }
         Cmd::Import => {
             let n = lever_core::import_existing()?;
             println!("{n} integration(s) imported");
@@ -327,10 +361,15 @@ fn main() -> Result<()> {
                 println!("desktop: {} | name: {} | version: {} | icon: {}", de.path.display(), entry.name, entry.version, entry.icon);
                 println!("update: {:?}", entry.update_info);
             }
-            println!(
-                "signature: {}",
-                lever_core::signature::inspect(&path).unwrap_or_else(|| "none".into())
-            );
+            let sig = lever_core::signature::inspect(&path);
+            let label = match sig.as_deref() {
+                Some("sha256-ok") => "hash matches (integrity)",
+                Some("pgp-ok") => "PGP signature verified",
+                Some("unverified") => "signature present, not verified",
+                Some("mismatch") => "hash or signature mismatch",
+                _ => "none",
+            };
+            println!("signature: {label}");
         }
     }
     Ok(())

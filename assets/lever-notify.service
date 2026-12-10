@@ -1,0 +1,6 @@
+[Unit]
+Description=Check AppImage updates with Lever
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lever notify

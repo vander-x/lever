@@ -33,6 +33,16 @@ install -Dm644 assets/lever.svg ~/.local/share/icons/hicolor/scalable/apps/lever
 
 Arch packaging is pending.
 
+### Daily update notice
+
+The package ships a systemd user timer. Enable it once:
+
+```bash
+systemctl --user enable --now lever-notify.timer
+```
+
+It runs `lever notify` daily; the command does nothing when "Notify updates" is off in Settings. For a source install, copy `assets/lever-notify.{service,timer}` to `~/.config/systemd/user/` and point `ExecStart` at the binary (`~/.local/bin/lever`).
+
 Running the integrated AppImages needs `fuse2` (their runtime mounts itself); the window needs Wayland (it is built Wayland-only, as Omarchy is) and renders on the CPU through tiny-skia, so it needs no Vulkan driver. `./scripts/build-release.sh` builds without embedding the builder's home path and fails if one leaks into the binary.
 
 ## Usage

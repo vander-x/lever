@@ -107,10 +107,25 @@ fn elf_section(data: &[u8], name: &str) -> Option<(usize, usize)> {
 }
 
 fn verify_pgp(signature: &str, digest: &str) -> String {
-    let dir = std::env::temp_dir();
-    let sig_path = dir.join(format!("lever-sig-{}.asc", std::process::id()));
-    let dig_path = dir.join(format!("lever-dig-{}.txt", std::process::id()));
-    if std::fs::write(&sig_path, signature).is_err() || std::fs::write(&dig_path, digest).is_err() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Diretório privado e imprevisível: nomes fixos em /tmp permitiam symlink
+    // para sobrescrever um arquivo do usuário antes do gpg ler a assinatura.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("lever-gpg-{}-{stamp}", std::process::id()));
+    if std::fs::create_dir(&dir).is_err() {
+        return "unverified".into();
+    }
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let sig_path = dir.join("sig.asc");
+    let dig_path = dir.join("digest.txt");
+    let written = std::fs::write(&sig_path, signature).is_ok()
+        && std::fs::write(&dig_path, digest).is_ok();
+    if !written {
+        let _ = std::fs::remove_dir_all(&dir);
         return "unverified".into();
     }
     let out = std::process::Command::new("gpg")
@@ -121,8 +136,7 @@ fn verify_pgp(signature: &str, digest: &str) -> String {
             dig_path.to_str().unwrap_or_default(),
         ])
         .output();
-    let _ = std::fs::remove_file(&sig_path);
-    let _ = std::fs::remove_file(&dig_path);
+    let _ = std::fs::remove_dir_all(&dir);
     match out {
         Ok(o) if o.status.success() => "pgp-ok".into(),
         Ok(o) => {
