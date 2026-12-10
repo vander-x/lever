@@ -76,7 +76,7 @@ lever remove <id>                          # undo the integration
 
 ## Status
 
-Early but usable: 52 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG; an SVG-only icon falls back to the generic mark.
+Early but usable: 54 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG; an SVG-only icon falls back to the generic mark.
 
 Checks run in parallel (6 workers over a shared connection pool), so checking 18 apps takes about 3.5 s instead of 21 s. Startup does not scan every installed font: the UI uses the embedded Fira Sans, so when `/usr/share/fonts` has huge directories (Noto CJK is ~300 MB) Lever points fontconfig only at a few Noto files (emoji and symbols, plus CJK under a CJK locale). Without that, the text stack reads the whole font set before the first frame, which on a busy HDD takes tens of seconds.
 
