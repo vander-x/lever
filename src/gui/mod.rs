@@ -4,8 +4,8 @@ use crate::i18n;
 use crate::settings::Settings;
 use crate::ui;
 use iced::widget::{
-    button, checkbox, column, container, image, mouse_area, row, rule, scrollable,
-    text_input, Space,
+    Space, button, checkbox, column, container, image, mouse_area, row, rule, scrollable,
+    text_input,
 };
 use iced::{Alignment, Element, Font, Length, Subscription, Task};
 use std::path::PathBuf;
@@ -96,10 +96,10 @@ fn thumbnail_handle(path: &std::path::Path, mtime: u64) -> Option<image::Handle>
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if cached_mtime >= mtime {
-        if let Some((w, h, rgba)) = read_thumb(&file) {
-            return Some(image::Handle::from_rgba(w, h, rgba));
-        }
+    if cached_mtime >= mtime
+        && let Some((w, h, rgba)) = read_thumb(&file)
+    {
+        return Some(image::Handle::from_rgba(w, h, rgba));
     }
     let (w, h, rgba) = if ext == "svg" {
         decode_svg(path)?
@@ -166,11 +166,15 @@ fn decode_png(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => data.to_vec(),
         png::ColorType::Rgb => data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2], 0xff])
             .collect(),
         png::ColorType::GrayscaleAlpha => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect(),
         png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 0xff]).collect(),
@@ -215,12 +219,10 @@ fn thumb_rgba(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
                 }
             }
             let o = ((ty * tw + tx) * 4) as usize;
-            if a > 0 {
-                out[o] = (r / a) as u8;
-                out[o + 1] = (g / a) as u8;
-                out[o + 2] = (b / a) as u8;
-            }
-            out[o + 3] = if n > 0 { (a / n) as u8 } else { 0 };
+            out[o] = r.checked_div(a).unwrap_or(0) as u8;
+            out[o + 1] = g.checked_div(a).unwrap_or(0) as u8;
+            out[o + 2] = b.checked_div(a).unwrap_or(0) as u8;
+            out[o + 3] = a.checked_div(n).unwrap_or(0) as u8;
         }
     }
     (tw, th, out)
@@ -322,7 +324,10 @@ fn short_path(path: &std::path::Path) -> String {
 impl App {
     /// Estado vazio: a janela pode aparecer antes de ler o estado e os ícones.
     fn base() -> Self {
-        let settings = Settings::load();
+        Self::with_settings(Settings::load())
+    }
+
+    fn with_settings(settings: Settings) -> Self {
         Self {
             items: Vec::new(),
             loaded: false,
@@ -358,6 +363,16 @@ impl App {
             old_days_input: settings.keep_old_days.to_string(),
             settings,
         }
+    }
+}
+
+impl App {
+    /// App vazio e determinístico para testes: não lê estado nem ícones reais.
+    #[cfg(test)]
+    fn test_app() -> Self {
+        let mut app = Self::with_settings(Settings::default());
+        app.loaded = true;
+        app
     }
 }
 
@@ -600,10 +615,8 @@ fn last_check_label() -> Option<String> {
 fn copy_to_clipboard(text: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let candidates: [(&str, &[&str]); 2] = [
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-    ];
+    let candidates: [(&str, &[&str]); 2] =
+        [("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])];
     for (cmd, args) in candidates {
         let Ok(mut child) = Command::new(cmd)
             .args(args)
@@ -692,10 +705,12 @@ fn toast_task_after(text: String, ms: u64) -> Task<Msg> {
 fn tick_watch() -> Subscription<Msg> {
     Subscription::run_with(1u8, |_| {
         let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(250));
-            if tx.try_send(Msg::Tick).is_err() && tx.is_closed() {
-                break;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                if tx.try_send(Msg::Tick).is_err() && tx.is_closed() {
+                    break;
+                }
             }
         });
         rx
@@ -936,7 +951,7 @@ impl App {
                     .collect();
                 let targeted = !pending.is_empty();
                 self.busy = Some("*".into());
-                self.toast = Some(i18n::t("checking and updating…").into());
+                self.toast = Some(i18n::t("checking and updating…"));
                 crate::update::reset_cancel();
                 let (mut tx, rx) = iced::futures::channel::mpsc::channel(64);
                 std::thread::spawn(move || {
@@ -977,7 +992,12 @@ impl App {
                 });
                 Task::stream(rx)
             }
-            Msg::UpdateProgress { id, done, total, name } => {
+            Msg::UpdateProgress {
+                id,
+                done,
+                total,
+                name,
+            } => {
                 let label = i18n::tf(
                     "updating {}/{}: {}",
                     &[&(done + 1).to_string(), &total.to_string(), &name],
@@ -1013,12 +1033,11 @@ impl App {
                     if done.contains(&&id) {
                         continue;
                     }
-                    if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-                        if item.new_version.is_none()
-                            && nv.as_deref() != Some(item.version.as_str())
-                        {
-                            item.new_version = nv;
-                        }
+                    if let Some(item) = self.items.iter_mut().find(|i| i.id == id)
+                        && item.new_version.is_none()
+                        && nv.as_deref() != Some(item.version.as_str())
+                    {
+                        item.new_version = nv;
                     }
                 }
                 let summary = update_summary(&updated, checked, &errors, cancelled);
@@ -1032,7 +1051,7 @@ impl App {
             }
             Msg::CheckAll => {
                 self.busy = Some("*".into());
-                self.toast = Some(i18n::t("querying updates…").into());
+                self.toast = Some(i18n::t("querying updates…"));
                 crate::update::reset_cancel();
                 let (tx, rx) = iced::futures::channel::mpsc::channel(64);
                 std::thread::spawn(move || {
@@ -1054,11 +1073,10 @@ impl App {
                         .into_iter()
                         .map(|(name, error)| format!("{name}: {error}"))
                         .collect();
-                    let _ = tx.lock().unwrap().try_send(Msg::Checked(
-                        list,
-                        errors,
-                        outcome.cancelled,
-                    ));
+                    let _ =
+                        tx.lock()
+                            .unwrap()
+                            .try_send(Msg::Checked(list, errors, outcome.cancelled));
                 });
                 Task::stream(rx)
             }
@@ -1071,7 +1089,7 @@ impl App {
             }
             Msg::CancelWork => {
                 crate::update::cancel();
-                self.toast = Some(i18n::t("cancelling…").into());
+                self.toast = Some(i18n::t("cancelling…"));
                 Task::none()
             }
             Msg::Resized(size) => {
@@ -1099,13 +1117,13 @@ impl App {
                 self.busy = None;
                 self.loaded = true;
                 let mut summary = if cancelled {
-                    i18n::t("check cancelled").into()
+                    i18n::t("check cancelled")
                 } else if list.is_empty() && errors.is_empty() {
-                    i18n::t("no app has an update source — use \"Source\"").into()
+                    i18n::t("no app has an update source — use \"Source\"")
                 } else if n == 0 {
-                    i18n::t("checked: nothing to update").into()
+                    i18n::t("checked: nothing to update")
                 } else if n == 1 {
-                    i18n::t("checked: 1 update available").into()
+                    i18n::t("checked: 1 update available")
                 } else {
                     i18n::tf("checked: {} updates available", &[&n.to_string()])
                 };
@@ -1131,10 +1149,7 @@ impl App {
                     .as_ref()
                     .and_then(|a| a.update_info.clone())
                     .unwrap_or_default();
-                self.opt_args = rec
-                    .as_ref()
-                    .map(|a| a.args.join(" "))
-                    .unwrap_or_default();
+                self.opt_args = rec.as_ref().map(|a| a.args.join(" ")).unwrap_or_default();
                 self.opt_env = rec
                     .as_ref()
                     .map(|a| {
@@ -1145,7 +1160,8 @@ impl App {
                             .join(" ")
                     })
                     .unwrap_or_default();
-                let (repo, pattern) = if let Some(rest) = current.strip_prefix("gh-releases-zsync|") {
+                let (repo, pattern) = if let Some(rest) = current.strip_prefix("gh-releases-zsync|")
+                {
                     let p: Vec<&str> = rest.split('|').collect();
                     (
                         format!("{}/{}", p.first().unwrap_or(&""), p.get(1).unwrap_or(&"")),
@@ -1157,10 +1173,14 @@ impl App {
                 self.source_repo = repo;
                 self.source_pattern = pattern;
                 self.opt_sig = rec.as_ref().and_then(|a| a.signature.clone());
-                self.opt_prev = rec
-                    .as_ref()
-                    .and_then(|a| a.previous_version.clone())
-                    .filter(|v| !v.is_empty());
+                self.opt_prev = rec.as_ref().and_then(|a| {
+                    a.previous_version
+                        .clone()
+                        .filter(|v| !v.is_empty())
+                        .filter(|_| {
+                            std::path::Path::new(&format!("{}.old", a.appimage_path)).exists()
+                        })
+                });
                 self.source_edit = Some(id);
                 Task::none()
             }
@@ -1213,7 +1233,7 @@ impl App {
                     return self.say(i18n::t("options saved"));
                 }
                 self.busy = Some(id.clone());
-                self.toast = Some(i18n::t("querying repository…").into());
+                self.toast = Some(i18n::t("querying repository…"));
                 Task::perform(
                     async move {
                         let pat = (!pat.is_empty()).then_some(pat.as_str());
@@ -1290,10 +1310,7 @@ impl App {
             }
             Msg::DeleteBackups => {
                 let n = crate::remove_all_old();
-                self.announce(
-                    i18n::tf("{} backup(s) deleted", &[&n.to_string()]),
-                    4200,
-                )
+                self.announce(i18n::tf("{} backup(s) deleted", &[&n.to_string()]), 4200)
             }
             Msg::TogglePin(id) => {
                 let mut st = match crate::state::State::load() {
@@ -1326,7 +1343,7 @@ impl App {
             }
             Msg::DetectSource(id) => {
                 self.busy = Some(id.clone());
-                self.toast = Some(i18n::t("searching for a source…").into());
+                self.toast = Some(i18n::t("searching for a source…"));
                 Task::perform(
                     async move {
                         match crate::autodetect_one(&id) {
@@ -1451,30 +1468,30 @@ impl App {
                 Task::none()
             }
             Msg::Tick => {
-                if self.busy.as_deref() == Some("*") {
-                    if let (Some(id), Some(label)) =
+                if self.busy.as_deref() == Some("*")
+                    && let (Some(id), Some(label)) =
                         (self.progress_id.clone(), self.progress_label.clone())
-                    {
-                        if let Some((read, Some(total))) = crate::update::progress(&id) {
-                            if total > 0 {
-                                let text = format!("{label} · {}%", read * 100 / total);
-                                if self.toast.as_deref() != Some(&text) {
-                                    self.toast = Some(text);
-                                }
-                            }
-                        }
+                    && let Some((read, Some(total))) = crate::update::progress(&id)
+                    && total > 0
+                {
+                    let pct = read
+                        .checked_mul(100)
+                        .and_then(|v| v.checked_div(total))
+                        .unwrap_or(0);
+                    let text = format!("{label} · {pct}%");
+                    if self.toast.as_deref() != Some(&text) {
+                        self.toast = Some(text);
                     }
                 }
-                if let Some(id) = self.busy.as_deref().filter(|b| *b != "*") {
-                    if let Some((read, total)) = crate::update::progress(id) {
-                        self.toast = Some(match total {
-                            Some(t) if t > 0 => i18n::tf(
-                                "updating {}… {}%",
-                                &[id, &(read * 100 / t).to_string()],
-                            ),
-                            _ => i18n::tf("updating {}…", &[id]),
-                        });
-                    }
+                if let Some(id) = self.busy.as_deref().filter(|b| *b != "*")
+                    && let Some((read, total)) = crate::update::progress(id)
+                {
+                    self.toast = Some(match total {
+                        Some(t) if t > 0 => {
+                            i18n::tf("updating {}… {}%", &[id, &(read * 100 / t).to_string()])
+                        }
+                        _ => i18n::tf("updating {}…", &[id]),
+                    });
                 }
                 Task::none()
             }
@@ -1610,7 +1627,10 @@ impl App {
                 .padding([6, 12])
                 .style(ui::ghost),
             column![
-                tx(i18n::t("App options")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
+                tx(i18n::t("App options"))
+                    .size(ui::px(20.0))
+                    .font(SEMIBOLD)
+                    .color(p.text),
                 tx(version_label).size(ui::px(12.0)).color(p.text_dim),
             ]
             .spacing(1),
@@ -1622,8 +1642,13 @@ impl App {
         let pattern_hint = i18n::t("e.g. App-*-x86_64.AppImage");
         let body = container(
             column![
-                tx(i18n::t("UPDATE")).size(ui::px(12.0)).font(SEMIBOLD).color(p.text_dim),
-                tx(i18n::t("GitHub repository (owner/repo)")).size(ui::px(13.0)).color(p.text_dim),
+                tx(i18n::t("UPDATE"))
+                    .size(ui::px(12.0))
+                    .font(SEMIBOLD)
+                    .color(p.text_dim),
+                tx(i18n::t("GitHub repository (owner/repo)"))
+                    .size(ui::px(13.0))
+                    .color(p.text_dim),
                 text_input(repo_hint.as_str(), &self.source_repo)
                     .font(BODY)
                     .on_input(Msg::SourceRepo)
@@ -1637,7 +1662,9 @@ impl App {
                         .style(ui::ghost),
                 ],
                 Space::new().height(4),
-                tx(i18n::t("File pattern (optional, accepts *)")).size(ui::px(13.0)).color(p.text_dim),
+                tx(i18n::t("File pattern (optional, accepts *)"))
+                    .size(ui::px(13.0))
+                    .color(p.text_dim),
                 text_input(pattern_hint.as_str(), &self.source_pattern)
                     .font(BODY)
                     .on_input(Msg::SourcePattern)
@@ -1660,7 +1687,11 @@ impl App {
             Some("unverified") => i18n::t("Signature present, not verified"),
             _ => i18n::t("No embedded signature"),
         };
-        let sig_color = if sig.as_deref() == Some("mismatch") { p.danger } else { p.text_dim };
+        let sig_color = if sig.as_deref() == Some("mismatch") {
+            p.danger
+        } else {
+            p.text_dim
+        };
         let prev = self.opt_prev.clone();
         let mut launch_row = row![
             button(tx(i18n::t("Save")).size(ui::px(13.0)))
@@ -1676,11 +1707,7 @@ impl App {
         if prev.is_some() {
             launch_row = launch_row.push(
                 button(tx(i18n::t("Revert")).size(ui::px(13.0)))
-                    .on_press_maybe(
-                        self.busy
-                            .is_none()
-                            .then(|| Msg::Revert(id.clone())),
-                    )
+                    .on_press_maybe(self.busy.is_none().then(|| Msg::Revert(id.clone())))
                     .padding([9, 14])
                     .style(ui::danger),
             );
@@ -1688,10 +1715,17 @@ impl App {
 
         let launch = container(
             column![
-                tx(i18n::t("EXECUTION")).size(ui::px(12.0)).font(SEMIBOLD).color(p.text_dim),
-                tx(i18n::tf("Signature: {}", &[&sig_label])).size(ui::px(12.0)).color(sig_color),
+                tx(i18n::t("EXECUTION"))
+                    .size(ui::px(12.0))
+                    .font(SEMIBOLD)
+                    .color(p.text_dim),
+                tx(i18n::tf("Signature: {}", &[&sig_label]))
+                    .size(ui::px(12.0))
+                    .color(sig_color),
                 Space::new().height(4),
-                tx(i18n::t("Launch arguments")).size(ui::px(13.0)).color(p.text_dim),
+                tx(i18n::t("Launch arguments"))
+                    .size(ui::px(13.0))
+                    .color(p.text_dim),
                 text_input(args_hint.as_str(), &self.opt_args)
                     .font(BODY)
                     .on_input(Msg::OptArgs)
@@ -1748,7 +1782,11 @@ impl App {
     fn header(&self) -> Element<'_, Msg> {
         let p = ui::pal();
         let n = self.items.len();
-        let upd = self.items.iter().filter(|i| i.new_version.is_some()).count();
+        let upd = self
+            .items
+            .iter()
+            .filter(|i| i.new_version.is_some())
+            .count();
         let subtitle = match (n, upd) {
             (1, 0) => i18n::t("1 AppImage integrated"),
             (1, 1) => i18n::t("1 AppImage · 1 update available"),
@@ -1838,15 +1876,13 @@ impl App {
     fn row_actions(&self, item: &Item, busy: bool) -> Element<'_, Msg> {
         let mut actions = row![].spacing(4).align_y(Alignment::Center);
 
-        if item.new_version.is_some() {
-            if !busy {
-                actions = actions.push(
-                    button(tx(i18n::t("Update")).size(ui::px(12.0)))
-                        .on_press(Msg::Update(item.id.clone()))
-                        .padding([6, 10])
-                        .style(ui::primary),
-                );
-            }
+        if item.new_version.is_some() && !busy {
+            actions = actions.push(
+                button(tx(i18n::t("Update")).size(ui::px(12.0)))
+                    .on_press(Msg::Update(item.id.clone()))
+                    .padding([6, 10])
+                    .style(ui::primary),
+            );
         }
 
         actions = actions.push(
@@ -1871,8 +1907,9 @@ impl App {
                         .style(ui::ghost),
                 )
                 .push(
-                    button(tx(i18n::t(if item.pinned { "Unpin" } else { "Pin" }))
-                        .size(ui::px(12.0)))
+                    button(
+                        tx(i18n::t(if item.pinned { "Unpin" } else { "Pin" })).size(ui::px(12.0)),
+                    )
                     .on_press_maybe((!busy).then(|| Msg::TogglePin(item.id.clone())))
                     .padding([6, 10])
                     .style(ui::ghost),
@@ -1899,8 +1936,8 @@ impl App {
         // cache do handle para não decodificar o PNG a cada repintura
         static LOGO: std::sync::OnceLock<Option<Icon>> = std::sync::OnceLock::new();
         let icon = LOGO.get_or_init(|| {
-            let p = crate::install::home()
-                .join(".local/share/icons/hicolor/256x256/apps/lever.png");
+            let p =
+                crate::install::home().join(".local/share/icons/hicolor/256x256/apps/lever.png");
             load_icon(Some(&p.display().to_string()))
         });
         match icon {
@@ -2099,14 +2136,17 @@ impl App {
         let mut shown = 0usize;
         for item in &self.items {
             if !self.filter.is_empty()
-                && !item.name.to_lowercase().contains(&self.filter.to_lowercase())
+                && !item
+                    .name
+                    .to_lowercase()
+                    .contains(&self.filter.to_lowercase())
             {
                 continue;
             }
             let selected = self.selected == Some(shown);
             shown += 1;
-            let busy = self.busy.as_deref() == Some(item.id.as_str())
-                || self.busy.as_deref() == Some("*");
+            let busy =
+                self.busy.as_deref() == Some(item.id.as_str()) || self.busy.as_deref() == Some("*");
 
             let icon_el: Element<'_, Msg> = match &item.icon {
                 Some(Icon::Png(h)) => image(h.clone()).width(30).height(30).into(),
@@ -2119,13 +2159,21 @@ impl App {
 
             let version_pill = if let Some(nv) = &item.new_version {
                 let target = clean_version(nv, &item.id);
-                container(tx(format!("{version} → {target}")).size(ui::px(11.0)).color(p.accent))
-                    .padding([2, 7])
-                    .style(ui::pill_accent)
+                container(
+                    tx(format!("{version} → {target}"))
+                        .size(ui::px(11.0))
+                        .color(p.accent),
+                )
+                .padding([2, 7])
+                .style(ui::pill_accent)
             } else if self.updated.contains(&item.id) {
-                container(tx(format!("{version} ✓")).size(ui::px(11.0)).color(p.success))
-                    .padding([2, 7])
-                    .style(ui::pill_success)
+                container(
+                    tx(format!("{version} ✓"))
+                        .size(ui::px(11.0))
+                        .color(p.success),
+                )
+                .padding([2, 7])
+                .style(ui::pill_success)
             } else {
                 container(tx(version).size(ui::px(11.0)).color(p.text_dim))
                     .padding([2, 7])
@@ -2136,7 +2184,10 @@ impl App {
                 container(
                     row![
                         icon_el,
-                        tx(&item.name).size(ui::px(14.0)).font(SEMIBOLD).color(p.text),
+                        tx(&item.name)
+                            .size(ui::px(14.0))
+                            .font(SEMIBOLD)
+                            .color(p.text),
                         version_pill,
                         Space::new().width(Length::Fill),
                         self.row_actions(item, busy),
@@ -2172,10 +2223,15 @@ impl App {
         } else if self.items.is_empty() {
             let empty = column![
                 self.logo(64.0),
-                tx(i18n::t("No AppImage integrated")).size(ui::px(16.0)).font(SEMIBOLD).color(p.text),
-                tx(i18n::t("Add an .AppImage file or drag it into this window."))
-                    .size(ui::px(13.0))
-                    .color(p.text_dim),
+                tx(i18n::t("No AppImage integrated"))
+                    .size(ui::px(16.0))
+                    .font(SEMIBOLD)
+                    .color(p.text),
+                tx(i18n::t(
+                    "Add an .AppImage file or drag it into this window."
+                ))
+                .size(ui::px(13.0))
+                .color(p.text_dim),
                 Space::new().height(6),
                 button(tx(i18n::t("Add AppImage")).size(ui::px(13.0)))
                     .on_press(Msg::AddFile)
@@ -2193,8 +2249,13 @@ impl App {
         } else if shown == 0 {
             container(
                 column![
-                    tx(i18n::t("Nothing found")).size(ui::px(15.0)).font(SEMIBOLD).color(p.text),
-                    tx(i18n::t("Adjust the search filter.")).size(ui::px(13.0)).color(p.text_dim),
+                    tx(i18n::t("Nothing found"))
+                        .size(ui::px(15.0))
+                        .font(SEMIBOLD)
+                        .color(p.text),
+                    tx(i18n::t("Adjust the search filter."))
+                        .size(ui::px(13.0))
+                        .color(p.text_dim),
                 ]
                 .spacing(4)
                 .align_x(Alignment::Center),
@@ -2268,7 +2329,13 @@ impl App {
 
     fn section<'a>(title: String, rows: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
         let p = ui::pal();
-        let mut col = column![tx(title).size(ui::px(12.0)).font(SEMIBOLD).color(p.text_dim)].spacing(10);
+        let mut col = column![
+            tx(title)
+                .size(ui::px(12.0))
+                .font(SEMIBOLD)
+                .color(p.text_dim)
+        ]
+        .spacing(10);
         for r in rows {
             col = col.push(r);
         }
@@ -2284,7 +2351,10 @@ impl App {
                 .padding([6, 12])
                 .style(ui::ghost),
             column![
-                tx(i18n::t("Settings")).size(ui::px(20.0)).font(SEMIBOLD).color(p.text),
+                tx(i18n::t("Settings"))
+                    .size(ui::px(20.0))
+                    .font(SEMIBOLD)
+                    .color(p.text),
                 tx(i18n::t("Integration behavior and update checks"))
                     .size(ui::px(12.0))
                     .color(p.text_dim),
@@ -2303,7 +2373,9 @@ impl App {
             vec![
                 row![
                     column![
-                        tx(i18n::t("AppImages folder")).size(ui::px(14.0)).color(p.text),
+                        tx(i18n::t("AppImages folder"))
+                            .size(ui::px(14.0))
+                            .color(p.text),
                         tx(i18n::t("Where files are kept after integrating"))
                             .size(ui::px(12.0))
                             .color(p.text_dim),
@@ -2345,22 +2417,26 @@ impl App {
             vec![
                 row![
                     column![
-                        tx(i18n::t("Open .AppImage with Lever")).size(ui::px(14.0)).color(p.text),
-                        tx(i18n::t("Double-clicking an AppImage opens Lever to integrate it"))
-                            .size(ui::px(12.0))
-                            .color(p.text_dim),
+                        tx(i18n::t("Open .AppImage with Lever"))
+                            .size(ui::px(14.0))
+                            .color(p.text),
+                        tx(i18n::t(
+                            "Double-clicking an AppImage opens Lever to integrate it"
+                        ))
+                        .size(ui::px(12.0))
+                        .color(p.text_dim),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(tx(i18n::t(if self.handler_registered {
-                        "Registered"
-                    } else {
-                        "Register"
-                    }))
-                    .size(ui::px(12.0)))
-                    .on_press_maybe(
-                        (!self.handler_registered).then_some(Msg::RegisterHandler),
+                    button(
+                        tx(i18n::t(if self.handler_registered {
+                            "Registered"
+                        } else {
+                            "Register"
+                        }))
+                        .size(ui::px(12.0))
                     )
+                    .on_press_maybe((!self.handler_registered).then_some(Msg::RegisterHandler),)
                     .padding([6, 10])
                     .style(ui::ghost),
                 ]
@@ -2375,7 +2451,9 @@ impl App {
             vec![
                 row![
                     column![
-                        tx(i18n::t("Keep old versions")).size(ui::px(14.0)).color(p.text),
+                        tx(i18n::t("Keep old versions"))
+                            .size(ui::px(14.0))
+                            .color(p.text),
                         tx(i18n::t("Days before .old is deleted (0 = never)"))
                             .size(ui::px(12.0))
                             .color(p.text_dim),
@@ -2455,7 +2533,11 @@ impl App {
         // atalhos de linha agem sobre a seleção atual
         let sel = self
             .selected
-            .and_then(|i| self.visible().get(i).map(|it| (it.id.clone(), it.folder.clone())))
+            .and_then(|i| {
+                self.visible()
+                    .get(i)
+                    .map(|it| (it.id.clone(), it.folder.clone()))
+            })
             .unwrap_or_default();
 
         let mut subs: Vec<Subscription<Msg>> = vec![
@@ -2468,43 +2550,47 @@ impl App {
             iced::keyboard::listen()
                 .with((sel, self.busy.is_some()))
                 .filter_map(|((sel, busy), event)| {
-                let (id, folder) = sel;
-                match event {
-                    iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                        use iced::keyboard::key::Named;
-                        match key {
-                            iced::keyboard::Key::Named(Named::Escape) => {
-                                if busy {
-                                    Some(Msg::CancelWork)
-                                } else {
-                                    Some(Msg::Esc)
-                                }
-                            }
-                            iced::keyboard::Key::Named(Named::F1) => Some(Msg::ToggleHelp),
-                            iced::keyboard::Key::Named(Named::ArrowDown) => Some(Msg::MoveSel(1)),
-                            iced::keyboard::Key::Named(Named::ArrowUp) => Some(Msg::MoveSel(-1)),
-                            iced::keyboard::Key::Named(Named::Enter) => Some(Msg::OpenSelected),
-                            iced::keyboard::Key::Character(c) if modifiers.control() => {
-                                match c.as_ref() {
-                                    "q" | "Q" => Some(Msg::Quit),
-                                    "o" | "O" => Some(Msg::AddFile),
-                                    "u" | "U" => Some(Msg::UpdateAll),
-                                    "r" | "R" => Some(Msg::CheckAll),
-                                    "m" | "M" if !id.is_empty() => Some(Msg::ToggleRow(id)),
-                                    "e" | "E" if !id.is_empty() => Some(Msg::SourceEdit(id)),
-                                    "f" | "F" if !folder.is_empty() => {
-                                        Some(Msg::OpenFolder(folder))
+                    let (id, folder) = sel;
+                    match event {
+                        iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                            use iced::keyboard::key::Named;
+                            match key {
+                                iced::keyboard::Key::Named(Named::Escape) => {
+                                    if busy {
+                                        Some(Msg::CancelWork)
+                                    } else {
+                                        Some(Msg::Esc)
                                     }
-                                    "?" => Some(Msg::ToggleHelp),
-                                    _ => None,
                                 }
+                                iced::keyboard::Key::Named(Named::F1) => Some(Msg::ToggleHelp),
+                                iced::keyboard::Key::Named(Named::ArrowDown) => {
+                                    Some(Msg::MoveSel(1))
+                                }
+                                iced::keyboard::Key::Named(Named::ArrowUp) => {
+                                    Some(Msg::MoveSel(-1))
+                                }
+                                iced::keyboard::Key::Named(Named::Enter) => Some(Msg::OpenSelected),
+                                iced::keyboard::Key::Character(c) if modifiers.control() => {
+                                    match c.as_ref() {
+                                        "q" | "Q" => Some(Msg::Quit),
+                                        "o" | "O" => Some(Msg::AddFile),
+                                        "u" | "U" => Some(Msg::UpdateAll),
+                                        "r" | "R" => Some(Msg::CheckAll),
+                                        "m" | "M" if !id.is_empty() => Some(Msg::ToggleRow(id)),
+                                        "e" | "E" if !id.is_empty() => Some(Msg::SourceEdit(id)),
+                                        "f" | "F" if !folder.is_empty() => {
+                                            Some(Msg::OpenFolder(folder))
+                                        }
+                                        "?" => Some(Msg::ToggleHelp),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
                             }
-                            _ => None,
                         }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            }),
+                }),
             iced::window::resize_events().map(|(_, size)| Msg::Resized(size)),
             env_watch(),
             socket_watch(),
@@ -2513,7 +2599,8 @@ impl App {
             subs.push(tick_watch());
         }
         Subscription::batch(subs)
-    }}
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2521,7 +2608,7 @@ mod tests {
 
     #[test]
     fn drop_invalido_nao_entra_em_panico() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         let task = app.update(Msg::Dropped(PathBuf::from("/nao/existe.AppImage")));
         drop(task);
         assert!(app.toast.is_some());
@@ -2559,7 +2646,7 @@ mod tests {
 
     #[test]
     fn timer_de_aviso_antigo_nao_apaga_o_aviso_novo() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.toast = Some("novo".into());
         let _ = app.update(Msg::ClearToast("velho".into()));
         assert_eq!(app.toast.as_deref(), Some("novo"));
@@ -2569,7 +2656,7 @@ mod tests {
 
     #[test]
     fn update_de_linha_encerra_o_estado_ocupado_e_erro_limpa_o_aviso() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.busy = Some("x".into());
         app.toast = Some("atualizando…".into());
         let _ = app.update(Msg::Updated {
@@ -2586,7 +2673,7 @@ mod tests {
 
     #[test]
     fn handler_registrado_renderiza_ajustes_desabilitado() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.mode = Mode::Settings;
         let _ = app.update(Msg::HandlerState(true));
         assert!(app.handler_registered);
@@ -2596,7 +2683,8 @@ mod tests {
     }
 
     #[test]
-    fn menu_de_linha_e_barra_de_erro_renderizam() {        let mut app = App::default();
+    fn menu_de_linha_e_barra_de_erro_renderizam() {
+        let mut app = App::test_app();
         app.loaded = true;
         app.expanded = Some("x".into());
         let _ = app.view();
@@ -2611,13 +2699,13 @@ mod tests {
 
     #[test]
     fn settings_view_renderiza() {
-        let app = App::default();
+        let app = App::test_app();
         let _ = app.view();
     }
 
     #[test]
     fn toggle_persiste() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         let before = app.settings.move_on_integrate;
         let _ = app.update(Msg::Toggle(Toggle::Move, !before));
         assert_eq!(app.settings.move_on_integrate, !before);
@@ -2626,14 +2714,14 @@ mod tests {
 
     #[test]
     fn lista_vazia_renderiza() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.items.clear();
         let _ = app.view();
     }
 
     #[test]
     fn fonte_invalida_avisa() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.source_edit = Some("x".into());
         app.source_repo = "sem-barra".into();
         let _ = app.update(Msg::SaveOptions);
@@ -2644,7 +2732,7 @@ mod tests {
 
     #[test]
     fn remover_exige_confirmacao() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.expanded = Some("x".into());
         let _ = app.update(Msg::Remove("x".into()));
         assert_eq!(app.confirm.as_deref(), Some("x"));
@@ -2659,7 +2747,7 @@ mod tests {
 
     #[test]
     fn esc_fecha_o_dialogo_de_integracao() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.pending = Some(std::path::PathBuf::from("/tmp/x.AppImage"));
         let _ = app.update(Msg::Esc);
         assert!(app.pending.is_none());
@@ -2667,17 +2755,14 @@ mod tests {
 
     #[test]
     fn so_conta_updates_encontrados() {
-        let items = vec![
-            fake_item("a", Some("2.0")),
-            fake_item("b", None),
-        ];
+        let items = vec![fake_item("a", Some("2.0")), fake_item("b", None)];
         assert_eq!(updates_pending(&items), 1);
         assert_eq!(updates_pending(&[]), 0);
     }
 
     #[test]
     fn aviso_nao_perde_update_pendente() {
-        let mut app = App::default();
+        let mut app = App::test_app();
         app.items = vec![fake_item("a", Some("2.0"))];
         app.busy = Some("a".into());
         let _ = app.update(Msg::Notice("cancelado".into()));
@@ -2724,10 +2809,10 @@ mod tests {
 
     #[test]
     fn thumb_reduz_preservando_proporcao_e_cor() {
-        let (w, h, px) = super::thumb_rgba(4, 4, &vec![255u8; 4 * 4 * 4], 2);
+        let (w, h, px) = super::thumb_rgba(4, 4, &[255u8; 4 * 4 * 4], 2);
         assert_eq!((w, h), (2, 2));
         assert!(px.chunks(4).all(|p| p == [255, 255, 255, 255]));
-        let (w, h, _) = super::thumb_rgba(8, 4, &vec![255u8; 8 * 4 * 4], 4);
+        let (w, h, _) = super::thumb_rgba(8, 4, &[255u8; 8 * 4 * 4], 4);
         assert_eq!((w, h), (4, 2));
     }
 

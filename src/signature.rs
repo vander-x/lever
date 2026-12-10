@@ -122,8 +122,8 @@ fn verify_pgp(signature: &str, digest: &str) -> String {
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     let sig_path = dir.join("sig.asc");
     let dig_path = dir.join("digest.txt");
-    let written = std::fs::write(&sig_path, signature).is_ok()
-        && std::fs::write(&dig_path, digest).is_ok();
+    let written =
+        std::fs::write(&sig_path, signature).is_ok() && std::fs::write(&dig_path, digest).is_ok();
     if !written {
         let _ = std::fs::remove_dir_all(&dir);
         return "unverified".into();

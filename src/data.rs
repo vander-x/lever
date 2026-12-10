@@ -195,11 +195,11 @@ mod tests {
     #[test]
     fn exec_tem_que_apontar_para_o_appimage() {
         let path = "/home/u/AppImages/x.AppImage";
+        assert!(exec_points_to("Exec=/home/u/AppImages/x.AppImage %U", path));
         assert!(exec_points_to(
-            "Exec=/home/u/AppImages/x.AppImage %U",
+            "Exec=env A=1 \"/home/u/AppImages/x.AppImage\"",
             path
         ));
-        assert!(exec_points_to("Exec=env A=1 \"/home/u/AppImages/x.AppImage\"", path));
         assert!(!exec_points_to("Exec=/home/u/AppImages/y.AppImage", path));
     }
 }

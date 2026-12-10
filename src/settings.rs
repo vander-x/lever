@@ -46,19 +46,6 @@ fn default_keep_days() -> u64 {
     30
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_antigas_ganham_30_dias_de_backup() {
-        let mut v = serde_json::to_value(Settings::default()).unwrap();
-        v.as_object_mut().unwrap().remove("keep_old_days");
-        let s: Settings = serde_json::from_value(v).unwrap();
-        assert_eq!(s.keep_old_days, 30);
-    }
-}
-
 fn config_path() -> PathBuf {
     crate::install::config_home().join("lever/settings.json")
 }
@@ -95,4 +82,17 @@ impl Settings {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_antigas_ganham_30_dias_de_backup() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("keep_old_days");
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.keep_old_days, 30);
+    }
 }

@@ -1,7 +1,7 @@
 //! Atualização de AppImages via X-AppImage-UpdateInformation (GitHub releases).
 
 use crate::state::AppRecord;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -179,7 +179,11 @@ fn latest_tag(owner: &str, repo: &str, prereleases: bool) -> Result<String> {
 
 fn tag_from_redirect(owner: &str, repo: &str) -> Option<String> {
     let url = format!("https://github.com/{owner}/{repo}/releases/latest");
-    let res = agent_no_redirect().get(&url).header("User-Agent", UA).call().ok()?;
+    let res = agent_no_redirect()
+        .get(&url)
+        .header("User-Agent", UA)
+        .call()
+        .ok()?;
     let location = res.headers().get("location")?.to_str().ok()?;
     let rest = location.split("/releases/tag/").nth(1)?;
     let tag = rest.split(['?', '#', '/']).next()?;
@@ -190,10 +194,7 @@ fn tag_from_redirect(owner: &str, repo: &str) -> Option<String> {
 fn first_tag(page: &str) -> Option<String> {
     page.split("/releases/tag/")
         .skip(1)
-        .filter_map(|rest| {
-            rest.split(|c: char| c == '"' || c == '\'' || c == '<' || c == ' ')
-                .next()
-        })
+        .filter_map(|rest| rest.split(['"', '\'', '<', ' ']).next())
         .find(|t| !t.is_empty() && !t.contains('*') && t.len() < 64)
         .map(|t| t.to_string())
 }
@@ -228,10 +229,10 @@ pub fn latest_version_with(rec: &AppRecord, prereleases: bool) -> Result<String>
         UpdateSource::Gh(src) => latest_tag(&src.owner, &src.repo, prereleases),
         UpdateSource::Zsync(url) => {
             let control = fetch_control(&url)?;
-            if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
-                if got.eq_ignore_ascii_case(&control.sha1) {
-                    return Ok(rec.version.clone());
-                }
+            if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path))
+                && got.eq_ignore_ascii_case(&control.sha1)
+            {
+                return Ok(rec.version.clone());
             }
             Ok(control
                 .filename
@@ -313,7 +314,9 @@ fn try_delta(rec: &AppRecord, control: &crate::zsync::Control, tmp: &str) -> Res
     )
 }
 
-static PROGRESS: OnceLock<Mutex<HashMap<String, (u64, Option<u64>)>>> = OnceLock::new();
+type ProgressMap = HashMap<String, (u64, Option<u64>)>;
+
+static PROGRESS: OnceLock<Mutex<ProgressMap>> = OnceLock::new();
 
 /// Pedido de cancelamento do update/verificação em andamento.
 static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -330,7 +333,7 @@ pub fn cancelled() -> bool {
     CANCEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn progress_map() -> &'static Mutex<HashMap<String, (u64, Option<u64>)>> {
+fn progress_map() -> &'static Mutex<ProgressMap> {
     PROGRESS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -354,7 +357,8 @@ fn clear_progress(id: &str) {
 fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
     use std::io::{Read, Write};
 
-    let res = agent().get(url)
+    let res = agent()
+        .get(url)
         .header("User-Agent", UA)
         .call()
         .with_context(|| format!("baixar {url}"))?;
@@ -380,10 +384,10 @@ fn download_to(url: &str, id: &str, dest: &std::path::Path) -> Result<u64> {
     file.flush()?;
     // Um corpo que termina antes do anunciado passa pelo read() sem erro; sem
     // esta comparação um download truncado só seria pego se houvesse .zsync.
-    if let Some(total) = total {
-        if read != total {
-            bail!("download incompleto: {read} de {total} bytes");
-        }
+    if let Some(total) = total
+        && read != total
+    {
+        bail!("download incompleto: {read} de {total} bytes");
     }
     Ok(read)
 }
@@ -467,34 +471,34 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
     let tmp = format!("{}.new", rec.appimage_path);
     let _cleanup = Cleanup(tmp.clone());
     let zsync_name = format!("{asset}.zsync");
+    let mut control = None;
     if delta_enabled() && assets.iter().any(|a| a == &zsync_name) {
         let zsync_url = format!(
             "https://github.com/{}/{}/releases/download/{}/{}",
             src.owner, src.repo, tag, zsync_name
         );
-        if let Ok(control) = fetch_control(&zsync_url) {
-            if try_delta(rec, &control, &tmp).is_ok()
+        if let Ok(fetched) = fetch_control(&zsync_url) {
+            if try_delta(rec, &fetched, &tmp).is_ok()
                 && is_elf(std::path::Path::new(&tmp))
-                && crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() != Some("mismatch")
+                && crate::signature::inspect(std::path::Path::new(&tmp)).as_deref()
+                    != Some("mismatch")
             {
                 install_new(rec, &tmp)?;
                 return Ok(Some(tag));
             }
+            control = Some(fetched);
         }
     }
-    if let Err(e) = download_to(&url, &rec.id, std::path::Path::new(&tmp)) {
-        return Err(e);
-    }
-    if let Err(e) = verify_download(
+    download_to(&url, &rec.id, std::path::Path::new(&tmp))?;
+    verify_download(
         std::path::Path::new(&tmp),
         &src.owner,
         &src.repo,
         &tag,
         asset,
         &assets,
-    ) {
-        return Err(e);
-    }
+        control.as_ref(),
+    )?;
     if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
         bail!("assinatura do AppImage não confere");
     }
@@ -504,24 +508,21 @@ fn update_gh(rec: &AppRecord, src: &GhSource) -> Result<Option<String>> {
 
 fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
     let control = fetch_control(url)?;
-    if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
-        if got.eq_ignore_ascii_case(&control.sha1) {
-            return Ok(None);
-        }
+    if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path))
+        && got.eq_ignore_ascii_case(&control.sha1)
+    {
+        return Ok(None);
     }
     let tmp = format!("{}.new", rec.appimage_path);
     let _cleanup = Cleanup(tmp.clone());
     let mut delta = false;
-    if delta_enabled() {
-        match try_delta(rec, &control, &tmp) {
-            Ok(()) => delta = true,
-            Err(_) => {}
-        }
+    if delta_enabled()
+        && let Ok(()) = try_delta(rec, &control, &tmp)
+    {
+        delta = true
     }
     if !delta {
-        if let Err(e) = download_to(&control.url, &rec.id, std::path::Path::new(&tmp)) {
-            return Err(e);
-        }
+        download_to(&control.url, &rec.id, std::path::Path::new(&tmp))?;
     }
     if !is_elf(std::path::Path::new(&tmp)) {
         bail!("download não é um AppImage (assinatura ELF ausente)");
@@ -529,7 +530,10 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
     if !delta {
         let got = sha1_file(std::path::Path::new(&tmp))?;
         if !got.eq_ignore_ascii_case(&control.sha1) {
-            bail!("SHA-1 não confere (esperado {}, obtido {got})", control.sha1);
+            bail!(
+                "SHA-1 não confere (esperado {}, obtido {got})",
+                control.sha1
+            );
         }
     }
     if crate::signature::inspect(std::path::Path::new(&tmp)).as_deref() == Some("mismatch") {
@@ -541,7 +545,11 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
         .trim_end_matches(".AppImage")
         .trim_end_matches(".appimage")
         .to_string();
-    Ok(Some(if version.is_empty() { "latest".into() } else { version }))
+    Ok(Some(if version.is_empty() {
+        "latest".into()
+    } else {
+        version
+    }))
 }
 
 /// Hash em hex, lido em blocos de 64 KB.
@@ -557,7 +565,11 @@ fn hash_file(path: &std::path::Path, alg: &'static ring::digest::Algorithm) -> R
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(h.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn sha256_file(path: &std::path::Path) -> Result<String> {
@@ -626,17 +638,23 @@ fn verify_download(
     tag: &str,
     asset: &str,
     assets: &[String],
+    control: Option<&crate::zsync::Control>,
 ) -> Result<()> {
     if !is_elf(path) {
         bail!("download não é um AppImage (assinatura ELF ausente)");
     }
     let zsync = format!("{asset}.zsync");
     if assets.iter().any(|a| a == &zsync) {
-        let url = format!(
-            "https://github.com/{owner}/{repo}/releases/download/{tag}/{zsync}"
-        );
-        let z = get_bytes(&url).with_context(|| format!("baixar {url}"))?;
-        let want = zsync_sha1(&z).context(".zsync sem SHA-1 no cabeçalho")?;
+        // o delta já baixou o controle; não baixa de novo no fallback
+        let want = match control {
+            Some(c) => c.sha1.clone(),
+            None => {
+                let url =
+                    format!("https://github.com/{owner}/{repo}/releases/download/{tag}/{zsync}");
+                let z = get_bytes(&url).with_context(|| format!("baixar {url}"))?;
+                zsync_sha1(&z).context(".zsync sem SHA-1 no cabeçalho")?
+            }
+        };
         let got = sha1_file(path)?;
         if !got.eq_ignore_ascii_case(&want) {
             bail!("SHA-1 do download não confere (esperado {want}, obtido {got})");
@@ -744,10 +762,10 @@ fn urlencode(s: &str) -> String {
 
 fn gh_get(url: &str) -> Result<String> {
     let mut req = agent().get(url).header("User-Agent", UA);
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-        if !token.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {token}"));
-        }
+    if let Ok(token) = std::env::var("GITHUB_TOKEN")
+        && !token.is_empty()
+    {
+        req = req.header("Authorization", &format!("Bearer {token}"));
     }
     let mut res = req.call().with_context(|| format!("GET {url}"))?;
     Ok(res.body_mut().read_to_string()?)
@@ -799,7 +817,10 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
     if tag.is_empty() {
         return None;
     }
-    let html = agent().get(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))
+    let html = agent()
+        .get(&format!(
+            "https://github.com/{repo}/releases/expanded_assets/{tag}"
+        ))
         .header("User-Agent", UA)
         .call()
         .ok()?
@@ -870,7 +891,10 @@ mod tests {
             hash_from_sums(&format!("{h}  dir/{asset}\n"), asset),
             Some(h.clone())
         );
-        assert_eq!(hash_from_sums(&format!("{h}  other.AppImage\n"), asset), None);
+        assert_eq!(
+            hash_from_sums(&format!("{h}  other.AppImage\n"), asset),
+            None
+        );
     }
 
     #[test]
@@ -892,7 +916,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_gh_info() {        let s = parse_update_info(
+    fn parses_gh_info() {
+        let s = parse_update_info(
             "gh-releases-zsync|storytold|anicraft|latest|anicraft-*.AppImage.zsync",
         )
         .unwrap();
@@ -902,7 +927,10 @@ mod tests {
 
     #[test]
     fn glob_matches() {
-        assert!(wildcard_match("anicraft-*-linux-x86_64.AppImage", "anicraft-0.3.0-linux-x86_64.AppImage"));
+        assert!(wildcard_match(
+            "anicraft-*-linux-x86_64.AppImage",
+            "anicraft-0.3.0-linux-x86_64.AppImage"
+        ));
         assert!(!wildcard_match("anicraft-*", "artcraft-0.4.1.AppImage"));
         assert!(wildcard_match("*.AppImage", "qualquer.AppImage"));
     }
@@ -926,7 +954,8 @@ mod tests {
 
     #[test]
     fn le_sha1_do_zsync() {
-        let z = b"zsync-0.6.2\nFilename: x.AppImage\nSHA-1: 0123456789abcdef0123456789abcdef01234567\n";
+        let z =
+            b"zsync-0.6.2\nFilename: x.AppImage\nSHA-1: 0123456789abcdef0123456789abcdef01234567\n";
         assert_eq!(
             zsync_sha1(z).as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567")
@@ -938,7 +967,7 @@ mod tests {
     fn rejeita_download_que_nao_e_elf() {
         let f = std::env::temp_dir().join("lever-verify-test.bin");
         std::fs::write(&f, b"<html>erro</html>").unwrap();
-        let err = verify_download(&f, "o", "r", "v1", "a", &[]).unwrap_err();
+        let err = verify_download(&f, "o", "r", "v1", "a", &[], None).unwrap_err();
         let _ = std::fs::remove_file(&f);
         assert!(err.to_string().contains("ELF"), "{err}");
     }

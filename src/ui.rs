@@ -2,8 +2,8 @@
 
 use iced::widget::{button, checkbox, container, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pal {
@@ -115,16 +115,25 @@ fn theme_dir() -> Option<std::path::PathBuf> {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
         .filter(|s| !s.is_empty())?;
-    let user = crate::install::home().join(".config/omarchy/themes").join(&slug);
+    let user = crate::install::home()
+        .join(".config/omarchy/themes")
+        .join(&slug);
     let sys = std::path::PathBuf::from("/usr/share/omarchy/themes").join(&slug);
-    [user, sys].into_iter().find(|p| p.join("colors.toml").exists())
+    [user, sys]
+        .into_iter()
+        .find(|p| p.join("colors.toml").exists())
 }
 
 /// Marca de mudança: o symlink do tema e o colors.toml que ele aponta.
 pub fn theme_stamp() -> Option<(u128, u128)> {
     fn t(p: &std::path::Path, follow: bool) -> u128 {
-        let md = if follow { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) };
-        md.and_then(|m| m.modified()).ok()
+        let md = if follow {
+            std::fs::metadata(p)
+        } else {
+            std::fs::symlink_metadata(p)
+        };
+        md.and_then(|m| m.modified())
+            .ok()
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0)
@@ -203,10 +212,10 @@ pub fn pal() -> Pal {
 /// Chamado pelo watcher quando o tema ou o shell.toml mudam.
 pub fn refresh_theme() {
     BASE.store(0, Ordering::Relaxed);
-    if let Some(cell) = PAL.get() {
-        if let Ok(mut c) = cell.lock() {
-            c.dirty = true;
-        }
+    if let Some(cell) = PAL.get()
+        && let Ok(mut c) = cell.lock()
+    {
+        c.dirty = true;
     }
 }
 
@@ -233,11 +242,8 @@ pub fn shell_stamp() -> u128 {
         .unwrap_or(0)
 }
 
-/// Raio de canto do Hyprland (cache em background).
-
 static RADIUS: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
-static RADIUS_REFRESHING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static RADIUS_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn radius_cache() -> std::path::PathBuf {
     crate::install::cache_home().join("lever/radius")
@@ -254,10 +260,10 @@ fn cached_rounding() -> f32 {
 /// medido e remede em background. `hyprctl` levava de 16 ms a meio segundo e
 /// segurava o primeiro frame.
 fn hyprland_rounding() -> f32 {
-    if let Ok(v) = RADIUS.lock() {
-        if let Some(v) = *v {
-            return v;
-        }
+    if let Ok(v) = RADIUS.lock()
+        && let Some(v) = *v
+    {
+        return v;
     }
     let cached = cached_rounding();
     if RADIUS_REFRESHING.swap(true, std::sync::atomic::Ordering::Relaxed) {

@@ -1,6 +1,6 @@
 //! Localiza o offset do SquashFS dentro de um AppImage e lê suas entradas.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use backhand::FilesystemReader;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -161,12 +161,7 @@ pub fn pick_desktop<'a>(entries: &'a [Entry], preferred: Option<&str>) -> Option
         } else {
             2
         };
-        (
-            rank,
-            if in_apps { 0usize } else { 1 },
-            stem.len(),
-            stem,
-        )
+        (rank, if in_apps { 0usize } else { 1 }, stem.len(), stem)
     });
     candidates.into_iter().next()
 }

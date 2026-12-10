@@ -24,9 +24,7 @@ pub fn lang() -> String {
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let cell = CACHE.get_or_init(|| {
-        std::sync::Mutex::new((u128::MAX, read_language()))
-    });
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new((u128::MAX, read_language())));
     let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
     if c.0 != stamp {
         c.1 = read_language();
@@ -85,9 +83,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "Include pre-releases" => "Incluir pré-releases",
         "BACKUPS" => "BACKUPS",
         "Keep old versions" => "Manter versões antigas",
-        "Days before .old is deleted (0 = never)" => {
-            "Dias antes de apagar o .old (0 = nunca)"
-        }
+        "Days before .old is deleted (0 = never)" => "Dias antes de apagar o .old (0 = nunca)",
         "Delete backups now" => "Excluir backups agora",
         "{} backup(s) deleted" => "{} backup(s) excluído(s)",
         "Also consider beta releases" => "Considera também versões beta",
@@ -119,9 +115,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "e.g. --no-sandbox --enable-features=WaylandWindowDecorations" => {
             "ex.: --no-sandbox --enable-features=WaylandWindowDecorations"
         }
-        "Environment (KEY=VALUE, space-separated)" => {
-            "Ambiente (CHAVE=VALOR, separado por espaço)"
-        }
+        "Environment (KEY=VALUE, space-separated)" => "Ambiente (CHAVE=VALOR, separado por espaço)",
         "e.g. MANGOHUD=1" => "ex.: MANGOHUD=1",
         "Save launch" => "Salvar execução",
         "Revert" => "Reverter",
@@ -130,9 +124,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "AppImages folder set to {}" => "pasta de AppImages alterada para {}",
         "Integrate this AppImage?" => "Integrar este AppImage?",
         "Integrate" => "Integrar",
-        "Lever is now the handler for .AppImage files" => {
-            "O Lever agora abre arquivos .AppImage"
-        }
+        "Lever is now the handler for .AppImage files" => "O Lever agora abre arquivos .AppImage",
         "Register .AppImage handler" => "Abrir .AppImage com o Lever",
         "Register" => "Registrar",
         "Registered" => "Registrado",
@@ -141,9 +133,7 @@ fn pt(key: &str) -> Option<&'static str> {
         }
         "Change folder" => "Trocar pasta",
         "Default" => "Padrão",
-        "AppImages folder reset to the default" => {
-            "pasta de AppImages restaurada para o padrão"
-        }
+        "AppImages folder reset to the default" => "pasta de AppImages restaurada para o padrão",
         "Open .AppImage with Lever" => "Abrir .AppImage com o Lever",
         "Double-clicking an AppImage opens Lever to integrate it" => {
             "Dois cliques em um AppImage abrem o Lever para integrar"
@@ -250,5 +240,4 @@ mod tests {
         assert_eq!(pt("Add"), Some("Adicionar"));
         assert_eq!(pt("não existe"), None);
     }
-
 }

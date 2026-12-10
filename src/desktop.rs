@@ -25,8 +25,10 @@ pub fn parse(id: &str, raw: &str) -> Result<DesktopEntry> {
         .or_else(|| field(raw, "Version"))
         .unwrap_or("0")
         .to_string();
-    if (version.is_empty() || version == "0") && name_version.is_some() {
-        version = name_version.unwrap();
+    if (version.is_empty() || version == "0")
+        && let Some(nv) = name_version
+    {
+        version = nv;
     }
     Ok(DesktopEntry {
         id: id.to_string(),
@@ -41,19 +43,19 @@ pub fn parse(id: &str, raw: &str) -> Result<DesktopEntry> {
 /// Separa "App (1.2.3)" em ("App", Some("1.2.3")).
 pub fn split_version(name: &str) -> (String, Option<String>) {
     let name = name.trim();
-    if let Some(end) = name.strip_suffix(')') {
-        if let Some(start) = end.rfind(" (") {
-            let inner = &end[start + 2..];
-            if !inner.is_empty()
-                && inner.chars().next().is_some_and(|c| c.is_ascii_digit())
-                && inner
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            {
-                let base = name[..start].trim();
-                if !base.is_empty() {
-                    return (base.to_string(), Some(inner.to_string()));
-                }
+    if let Some(end) = name.strip_suffix(')')
+        && let Some(start) = end.rfind(" (")
+    {
+        let inner = &end[start + 2..];
+        if !inner.is_empty()
+            && inner.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            let base = name[..start].trim();
+            if !base.is_empty() {
+                return (base.to_string(), Some(inner.to_string()));
             }
         }
     }
@@ -255,7 +257,10 @@ mod tests {
 
     #[test]
     fn exec_escapado() {
-        assert_eq!(quote_exec("/home/u/a b.AppImage"), "\"/home/u/a b.AppImage\"");
+        assert_eq!(
+            quote_exec("/home/u/a b.AppImage"),
+            "\"/home/u/a b.AppImage\""
+        );
         assert_eq!(quote_exec("/tmp/x\"y"), "\"/tmp/x\\\"y\"");
         assert_eq!(quote_exec("/tmp/50%"), "\"/tmp/50%%\"");
     }
@@ -268,13 +273,19 @@ mod tests {
         assert!(out.contains("Name=AniCraft\n"), "{out}");
         assert!(!out.contains("Name=AniCraft (0.3.0)"), "{out}");
         assert!(out.contains("X-AppImage-Version=0.3.0\n"), "{out}");
-        assert!(out.contains("Exec=\"/home/u/AppImages/anicraft.appimage\" %U"), "{out}");
+        assert!(
+            out.contains("Exec=\"/home/u/AppImages/anicraft.appimage\" %U"),
+            "{out}"
+        );
     }
 
     #[test]
     fn action_name_intacto() {
         let raw = "[Desktop Entry]\nName=App (1.0)\nIcon=x\nType=Application\n\n[Desktop Action new]\nName=New Window\nExec=app --new\n";
         let out = render(&entry(raw, "1.0"), "/a", "x");
-        assert!(out.contains("[Desktop Action new]\nName=New Window"), "{out}");
+        assert!(
+            out.contains("[Desktop Action new]\nName=New Window"),
+            "{out}"
+        );
     }
 }

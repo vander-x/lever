@@ -1,11 +1,11 @@
 //! Núcleo do Lever: leitura de AppImage, integração e atualização, tudo em Rust puro.
 
 pub mod appimage;
-pub mod gui;
-pub mod i18n;
 pub mod data;
 pub mod desktop;
 pub mod fonts;
+pub mod gui;
+pub mod i18n;
 pub mod install;
 pub mod instance;
 pub mod settings;
@@ -28,7 +28,11 @@ pub fn integrate(path: &Path) -> Result<AppRecord> {
     // re-integrar não deve perder configuração do app
     let old = st
         .get(&rec.id)
-        .or_else(|| st.apps.iter().find(|a| a.appimage_path == rec.appimage_path))
+        .or_else(|| {
+            st.apps
+                .iter()
+                .find(|a| a.appimage_path == rec.appimage_path)
+        })
         .cloned();
     if let Some(old) = old {
         if rec.update_info.is_none() {
@@ -48,15 +52,16 @@ pub fn integrate(path: &Path) -> Result<AppRecord> {
     }
     // detecção automática da fonte (como o Gear Lever faz com o X-AppImage-UpdateInformation,
     // mas inferindo o repositório quando a info não está embutida)
-    if rec.update_info.is_none() && cfg.auto_detect_source {
-        if let Ok(Some(src)) = update::auto_detect(&rec.id, &rec.name) {
-            rec.update_info = Some(format!(
-                "gh-releases-zsync|{}|{}|{}|{}",
-                src.owner, src.repo, src.tag, src.pattern
-            ));
-            if let Ok(latest) = update::latest_version(&rec) {
-                rec.version = latest;
-            }
+    if rec.update_info.is_none()
+        && cfg.auto_detect_source
+        && let Ok(Some(src)) = update::auto_detect(&rec.id, &rec.name)
+    {
+        rec.update_info = Some(format!(
+            "gh-releases-zsync|{}|{}|{}|{}",
+            src.owner, src.repo, src.tag, src.pattern
+        ));
+        if let Ok(latest) = update::latest_version(&rec) {
+            rec.version = latest;
         }
     }
     // versão conhecida (do estado/update) vai para X-AppImage-Version
@@ -121,6 +126,9 @@ pub fn update(id: &str) -> Result<Option<String>> {
                 r.icon_name = fresh.icon_name;
                 r.desktop_path = fresh.desktop_path;
                 r.appimage_path = fresh.appimage_path;
+                // o hash embutido é do binário novo; sem isto a tela de
+                // Opções continuaria mostrando o status da versão antiga
+                r.signature = fresh.signature;
             }
         }
         if let Some(r) = st.get_mut(id) {
@@ -190,14 +198,6 @@ pub fn check(id: &str) -> Result<(String, String)> {
 
 /// Remove backups `.old` mais antigos que `days` (0 = nunca). Devolve quantos
 /// saíram. O revert deixa de funcionar depois do prazo, por desenho.
-fn old_backups() -> Vec<String> {
-    list()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| format!("{}.old", r.appimage_path))
-        .collect()
-}
-
 pub fn prune_old(days: u64) -> usize {
     use std::time::{Duration, SystemTime};
     if days == 0 {
@@ -206,24 +206,40 @@ pub fn prune_old(days: u64) -> usize {
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
         return 0;
     };
-    old_backups()
-        .into_iter()
-        .filter(|old| {
-            std::fs::metadata(old)
-                .and_then(|m| m.modified())
-                .map(|m| m < cutoff)
-                .unwrap_or(false)
-                && std::fs::remove_file(old).is_ok()
-        })
-        .count()
+    let mut st = state::State::load().unwrap_or_default();
+    let mut removed = 0;
+    for rec in &mut st.apps {
+        let old = format!("{}.old", rec.appimage_path);
+        let stale = std::fs::metadata(&old)
+            .and_then(|m| m.modified())
+            .map(|m| m < cutoff)
+            .unwrap_or(false);
+        if stale && std::fs::remove_file(&old).is_ok() {
+            rec.previous_version = None;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let _ = st.save();
+    }
+    removed
 }
 
 /// Apaga todos os `.old` agora, sem esperar o prazo de retenção.
 pub fn remove_all_old() -> usize {
-    old_backups()
-        .into_iter()
-        .filter(|old| std::fs::remove_file(old).is_ok())
-        .count()
+    let mut st = state::State::load().unwrap_or_default();
+    let mut removed = 0;
+    for rec in &mut st.apps {
+        let old = format!("{}.old", rec.appimage_path);
+        if std::fs::remove_file(&old).is_ok() {
+            rec.previous_version = None;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let _ = st.save();
+    }
+    removed
 }
 
 /// Um app verificado, com a versão nova quando há atualização.
@@ -250,8 +266,8 @@ pub fn check_all<F>(concurrency: usize, progress: F) -> CheckAllOutcome
 where
     F: Fn(&AppRecord, usize, usize) + Sync,
 {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let apps: Vec<_> = list()
         .unwrap_or_default()
@@ -267,32 +283,34 @@ where
     let workers = total.min(concurrency.max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(a) = apps.get(i) else { break };
-                if update::cancelled() {
-                    break;
-                }
-                progress(a, done.fetch_add(1, Ordering::Relaxed), total);
-                match check_record(a, prereleases) {
-                    Ok((cur, latest)) if cur != latest => {
-                        results.lock().unwrap().push(CheckedApp {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(a) = apps.get(i) else { break };
+                    if update::cancelled() {
+                        break;
+                    }
+                    progress(a, done.fetch_add(1, Ordering::Relaxed), total);
+                    match check_record(a, prereleases) {
+                        Ok((cur, latest)) if cur != latest => {
+                            results.lock().unwrap().push(CheckedApp {
+                                id: a.id.clone(),
+                                name: a.name.clone(),
+                                cur,
+                                latest: Some(latest),
+                            })
+                        }
+                        Ok((cur, _)) => results.lock().unwrap().push(CheckedApp {
                             id: a.id.clone(),
                             name: a.name.clone(),
                             cur,
-                            latest: Some(latest),
-                        })
+                            latest: None,
+                        }),
+                        Err(e) => errors
+                            .lock()
+                            .unwrap()
+                            .push((a.name.clone(), format!("{e:#}"))),
                     }
-                    Ok((cur, _)) => results.lock().unwrap().push(CheckedApp {
-                        id: a.id.clone(),
-                        name: a.name.clone(),
-                        cur,
-                        latest: None,
-                    }),
-                    Err(e) => errors
-                        .lock()
-                        .unwrap()
-                        .push((a.name.clone(), format!("{e:#}"))),
                 }
             });
         }
@@ -382,9 +400,7 @@ pub fn import_existing() -> Result<usize> {
             .unwrap_or("")
             .split_whitespace()
             .map(|t| t.trim_matches('"').to_string())
-            .find(|t| {
-                t.to_lowercase().ends_with(".appimage") && std::path::Path::new(t).exists()
-            });
+            .find(|t| t.to_lowercase().ends_with(".appimage") && std::path::Path::new(t).exists());
         let Some(exec) = exec else { continue };
         let id = p
             .file_stem()
@@ -530,7 +546,10 @@ pub fn dedupe() -> Result<usize> {
             }
             Some(keep) => {
                 // mantém o registro com fonte de update; senão, o que casa com o arquivo
-                let keep_has = st.get(keep).map(|k| k.update_info.is_some()).unwrap_or(false);
+                let keep_has = st
+                    .get(keep)
+                    .map(|k| k.update_info.is_some())
+                    .unwrap_or(false);
                 let file_stem = std::path::Path::new(&a.appimage_path)
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())

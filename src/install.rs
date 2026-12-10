@@ -4,7 +4,7 @@ use crate::appimage;
 use crate::desktop;
 use crate::settings::Settings;
 use crate::state::AppRecord;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -261,7 +261,6 @@ pub fn safe_icon_name(raw: &str, fallback: &str) -> String {
     }
 }
 
-
 /// Garante `X-AppImage-Version=<v>` no .desktop, sem duplicar a chave.
 pub fn set_version_key(desktop: &Path, version: &str) -> Result<()> {
     let raw = fs::read_to_string(desktop)?;
@@ -322,10 +321,10 @@ pub fn rewrite_icon_key(desktop: &Path, name: &str) -> Result<()> {
 
 /// Garante que o ícone do app exista no tema hicolor (conserta imports antigos).
 pub fn ensure_icon(rec: &AppRecord) -> Result<Option<String>> {
-    if let Some(p) = &rec.icon_path {
-        if Path::new(p).exists() {
-            return Ok(None);
-        }
+    if let Some(p) = &rec.icon_path
+        && Path::new(p).exists()
+    {
+        return Ok(None);
     }
     let appimage = Path::new(&rec.appimage_path);
     if !appimage.exists() {
@@ -350,7 +349,10 @@ pub fn ensure_icon(rec: &AppRecord) -> Result<Option<String>> {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        ext == "png" || ext == "svg" || ext == "xpm" || p.file_name().is_some_and(|f| f == ".DirIcon")
+        ext == "png"
+            || ext == "svg"
+            || ext == "xpm"
+            || p.file_name().is_some_and(|f| f == ".DirIcon")
     })?;
     let icon = appimage::pick_icon_multi(&entries, &lookup);
     let Some(icon) = icon else { return Ok(None) };
@@ -376,18 +378,21 @@ pub fn ensure_icon(rec: &AppRecord) -> Result<Option<String>> {
 }
 
 pub fn refresh_caches() {
-    let _ = Command::new("update-desktop-database")
-        .arg(desktop_dir())
-        .status();
-    let _ = Command::new("gtk-update-icon-cache")
-        .args(["-f", "-t", "-q"])
-        .arg(icon_root())
-        .status();
+    // Testes não devem rodar update-desktop-database/gtk no HOME real.
+    #[cfg(not(test))]
+    {
+        let _ = Command::new("update-desktop-database")
+            .arg(desktop_dir())
+            .status();
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t", "-q"])
+            .arg(icon_root())
+            .status();
+    }
 }
 
 pub const HANDLER: &str = "lever-handler.desktop";
-pub const APPIMAGE_MIMES: [&str; 2] =
-    ["application/vnd.appimage", "application/x-appimage"];
+pub const APPIMAGE_MIMES: [&str; 2] = ["application/vnd.appimage", "application/x-appimage"];
 
 fn mime_default(mime: &str) -> Option<String> {
     let out = Command::new("xdg-mime")
@@ -448,7 +453,10 @@ mod tests {
         };
         super::unintegrate(&rec, true).unwrap();
         assert!(!app.exists(), "AppImage continuou no disco");
-        assert!(!dir.join("x.AppImage.old").exists(), ".old continuou no disco");
+        assert!(
+            !dir.join("x.AppImage.old").exists(),
+            ".old continuou no disco"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

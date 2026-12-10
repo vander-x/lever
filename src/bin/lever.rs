@@ -2,18 +2,40 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 
 enum Cmd {
-    Integrate { path: PathBuf },
-    Open { path: PathBuf },
-    Revert { id: String },
-    List { json: bool },
-    Remove { id: String },
-    Pin { id: String },
-    Unpin { id: String },
-    Prune { days: Option<u64> },
-    Update { id: String },
+    Integrate {
+        path: PathBuf,
+    },
+    Open {
+        path: PathBuf,
+    },
+    Revert {
+        id: String,
+    },
+    List {
+        json: bool,
+    },
+    Remove {
+        id: String,
+    },
+    Pin {
+        id: String,
+    },
+    Unpin {
+        id: String,
+    },
+    Prune {
+        days: Option<u64>,
+    },
+    Update {
+        id: String,
+    },
     UpdateAll,
-    Inspect { path: PathBuf },
-    Check { id: String },
+    Inspect {
+        path: PathBuf,
+    },
+    Check {
+        id: String,
+    },
     CheckAll,
     Notify,
     Import,
@@ -21,8 +43,14 @@ enum Cmd {
     FixDesktop,
     Contrast,
     Dedupe,
-    Autodetect { apply: bool },
-    SetUpdate { id: String, repo: String, pattern: Option<String> },
+    Autodetect {
+        apply: bool,
+    },
+    SetUpdate {
+        id: String,
+        repo: String,
+        pattern: Option<String>,
+    },
 }
 
 fn print_help() {
@@ -175,7 +203,10 @@ fn main() -> Result<()> {
     match parse_args()? {
         Cmd::Integrate { path } => {
             let rec = lever_core::integrate(&path)?;
-            println!("integrated: {} ({}) -> {}", rec.name, rec.id, rec.desktop_path);
+            println!(
+                "integrated: {} ({}) -> {}",
+                rec.name, rec.id, rec.desktop_path
+            );
         }
         Cmd::Open { path } => {
             let rec = lever_core::integrate(&path)?;
@@ -194,7 +225,13 @@ fn main() -> Result<()> {
                     println!("no AppImage integrated");
                 }
                 for a in apps {
-                    println!("{:<24} {:<12} {} {}", a.id, a.version, a.name, a.update_info.is_some().then_some("[upd]").unwrap_or(""));
+                    println!(
+                        "{:<24} {:<12} {} {}",
+                        a.id,
+                        a.version,
+                        a.name,
+                        if a.update_info.is_some() { "[upd]" } else { "" }
+                    );
                 }
             }
         }
@@ -221,9 +258,7 @@ fn main() -> Result<()> {
             println!("unpinned: {id}");
         }
         Cmd::Prune { days } => {
-            let days = days.unwrap_or_else(|| {
-                lever_core::settings::Settings::load().keep_old_days
-            });
+            let days = days.unwrap_or_else(|| lever_core::settings::Settings::load().keep_old_days);
             let n = lever_core::prune_old(days);
             println!("removed {n} old backup(s)");
         }
@@ -260,10 +295,18 @@ fn main() -> Result<()> {
             for (id, repo) in &found {
                 println!("{id} -> {repo}");
             }
-            println!("{} source(s) {}", found.len(), if apply { "saved" } else { "found (use --apply)" });
+            println!(
+                "{} source(s) {}",
+                found.len(),
+                if apply {
+                    "saved"
+                } else {
+                    "found (use --apply)"
+                }
+            );
         }
         Cmd::Contrast => {
-            use lever_core::ui::{contrast_ratio, palette_for, MIN_CONTRAST};
+            use lever_core::ui::{MIN_CONTRAST, contrast_ratio, palette_for};
             let mut dirs = Vec::new();
             for base in [
                 std::path::PathBuf::from("/usr/share/omarchy/themes"),
@@ -278,7 +321,10 @@ fn main() -> Result<()> {
                 }
             }
             dirs.sort();
-            println!("{:<22} {:>10} {:>10} {:>10} {:>10}  status", "theme", "text/bg", "dim/card", "btn/accent", "danger/card");
+            println!(
+                "{:<22} {:>10} {:>10} {:>10} {:>10}  status",
+                "theme", "text/bg", "dim/card", "btn/accent", "danger/card"
+            );
             let mut fails = 0;
             for d in dirs {
                 let Some(p) = palette_for(&d) else { continue };
@@ -293,7 +339,10 @@ fn main() -> Result<()> {
                 println!(
                     "{:<22} {:>8.2}:1 {:>8.2}:1 {:>8.2}:1 {:>8.2}:1  {}",
                     d.file_name().unwrap().to_string_lossy(),
-                    a, b, c, e,
+                    a,
+                    b,
+                    c,
+                    e,
                     if ok { "ok" } else { "FAIL" }
                 );
             }
@@ -404,7 +453,13 @@ fn main() -> Result<()> {
             if let Some(de) = lever_core::appimage::pick_desktop(&entries, None) {
                 let raw = String::from_utf8_lossy(&de.data);
                 let entry = lever_core::desktop::parse("inspect", &raw)?;
-                println!("desktop: {} | name: {} | version: {} | icon: {}", de.path.display(), entry.name, entry.version, entry.icon);
+                println!(
+                    "desktop: {} | name: {} | version: {} | icon: {}",
+                    de.path.display(),
+                    entry.name,
+                    entry.version,
+                    entry.icon
+                );
                 println!("update: {:?}", entry.update_info);
             }
             let sig = lever_core::signature::inspect(&path);

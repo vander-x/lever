@@ -1,4 +1,4 @@
-use lever_core::gui::{load_items, App};
+use lever_core::gui::{App, load_items};
 
 fn theme(_state: &App) -> iced::Theme {
     lever_core::ui::theme()
@@ -49,7 +49,11 @@ fn main() -> iced::Result {
                 it.id,
                 it.version,
                 it.name,
-                if it.has_update { "[sincronizável]" } else { "" }
+                if it.has_update {
+                    "[sincronizável]"
+                } else {
+                    ""
+                }
             );
         }
         return Ok(());

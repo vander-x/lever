@@ -85,7 +85,7 @@ impl State {
         } else {
             self.apps.push(rec);
         }
-        self.apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.apps.sort_by_key(|a| a.name.to_lowercase());
     }
 
     pub fn remove(&mut self, id: &str) {

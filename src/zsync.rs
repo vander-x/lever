@@ -5,7 +5,7 @@
 //! faltam, por HTTP Range. O SHA-1 do controle fecha a conta; qualquer erro
 //! deixa o chamador cair no download inteiro.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use md4::{Digest, Md4};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -77,11 +77,7 @@ pub fn parse(bytes: &[u8], base_url: &str) -> Result<Control> {
                 if parts.len() != 3 {
                     bail!("Hash-Lengths inválido: {value}");
                 }
-                hash_lengths = Some((
-                    parts[0].parse()?,
-                    parts[1].parse()?,
-                    parts[2].parse()?,
-                ));
+                hash_lengths = Some((parts[0].parse()?, parts[1].parse()?, parts[2].parse()?));
             }
             "URL" => url = Some(value.to_string()),
             "SHA-1" => sha1 = Some(value.to_ascii_lowercase()),
@@ -90,7 +86,8 @@ pub fn parse(bytes: &[u8], base_url: &str) -> Result<Control> {
         }
     }
 
-    let (seq_matches, rsum_bytes, strong_bytes) = hash_lengths.context(".zsync sem Hash-Lengths")?;
+    let (seq_matches, rsum_bytes, strong_bytes) =
+        hash_lengths.context(".zsync sem Hash-Lengths")?;
     if blocksize == 0 || length == 0 {
         bail!(".zsync sem Blocksize/Length");
     }
@@ -159,7 +156,9 @@ fn header_end(data: &[u8]) -> Option<usize> {
 }
 
 fn read_be(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0u32, |acc, byte| (acc << 8) | *byte as u32)
+    bytes
+        .iter()
+        .fold(0u32, |acc, byte| (acc << 8) | *byte as u32)
 }
 
 fn resolve_url(base: &str, relative: &str) -> String {
@@ -167,11 +166,11 @@ fn resolve_url(base: &str, relative: &str) -> String {
         return relative.to_string();
     }
     let dir = base.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-    if relative.starts_with('/') {
-        if let Some((scheme, rest)) = base.split_once("://") {
-            let host = rest.split('/').next().unwrap_or("");
-            return format!("{scheme}://{host}{relative}");
-        }
+    if relative.starts_with('/')
+        && let Some((scheme, rest)) = base.split_once("://")
+    {
+        let host = rest.split('/').next().unwrap_or("");
+        return format!("{scheme}://{host}{relative}");
     }
     format!("{dir}/{relative}")
 }
@@ -231,7 +230,10 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
     }
     let lookup = |key: u32| -> &[u32] {
         if control.rsum_bytes == 2 {
-            direct.get(key as usize).map(|v| v.as_slice()).unwrap_or(&[])
+            direct
+                .get(key as usize)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
         } else {
             map.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
         }
@@ -239,7 +241,7 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
 
     let size = control.blocksize;
     let last = count - 1;
-    let partial = control.length % size as u64 != 0;
+    let partial = !control.length.is_multiple_of(size as u64);
     // Orçamento de MD4: padding/trechos repetidos fazem a chave fraca casar
     // em quase todo byte e o laço hashearia gigabytes. Ao estourar, paramos de
     // casar; o que sobrou é baixado no update normal.
@@ -251,21 +253,17 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
         'scan: loop {
             // Caminho rápido: o bloco na posição alinhada é o caso comum
             // (o arquivo mudou em poucos lugares) e evita a rolagem por byte.
-            if offset % size == 0 && offset + size <= old.len() {
+            if offset.is_multiple_of(size) && offset + size <= old.len() {
                 let index = offset / size;
-                if index < count
-                    && !(partial && index == last)
-                    && sources[index].is_none()
-                    && {
-                        hashes += 1;
-                        hashes <= MAX_STRONG_HASHES
-                            && strong_eq(
-                                &old[offset..offset + size],
-                                &control.blocks[index],
-                                control.strong_bytes,
-                            )
-                    }
-                {
+                if index < count && !(partial && index == last) && sources[index].is_none() && {
+                    hashes += 1;
+                    hashes <= MAX_STRONG_HASHES
+                        && strong_eq(
+                            &old[offset..offset + size],
+                            &control.blocks[index],
+                            control.strong_bytes,
+                        )
+                } {
                     sources[index] = Some(offset as u64);
                     let paired = control.seq_matches >= 2
                         && index + 1 < count
@@ -319,17 +317,15 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
                     if control.seq_matches >= 2 && index + 1 < count {
                         // Dois blocos seguidos: reduz o falso positivo dos poucos
                         // bytes de checksum que o zsync costuma publicar.
-                        if offset + 2 * size <= old.len()
-                            && {
-                                hashes += 1;
-                                hashes <= MAX_STRONG_HASHES
-                                    && strong_eq(
-                                        &old[offset + size..offset + 2 * size],
-                                        &control.blocks[index + 1],
-                                        control.strong_bytes,
-                                    )
-                            }
-                        {
+                        if offset + 2 * size <= old.len() && {
+                            hashes += 1;
+                            hashes <= MAX_STRONG_HASHES
+                                && strong_eq(
+                                    &old[offset + size..offset + 2 * size],
+                                    &control.blocks[index + 1],
+                                    control.strong_bytes,
+                                )
+                        } {
                             sources[index] = Some(offset as u64);
                             sources[index + 1] = Some((offset + size) as u64);
                             offset += 2 * size;
@@ -370,7 +366,11 @@ pub fn match_blocks(old: &[u8], control: &Control) -> Matched {
         let start = index * size;
         if start + size <= old.len() {
             hashes += 1;
-            if strong_eq(&old[start..start + size], &control.blocks[index], control.strong_bytes) {
+            if strong_eq(
+                &old[start..start + size],
+                &control.blocks[index],
+                control.strong_bytes,
+            ) {
                 sources[index] = Some(start as u64);
             }
         }
@@ -415,7 +415,8 @@ pub fn apply(
 ) -> Result<()> {
     let size = control.blocksize;
     let count = control.blocks.len();
-    let mut file = std::fs::File::create(out).with_context(|| format!("criar {}", out.display()))?;
+    let mut file =
+        std::fs::File::create(out).with_context(|| format!("criar {}", out.display()))?;
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
     let mut written = 0u64;
     const RUN: u64 = 8 * 1024 * 1024;
@@ -457,11 +458,7 @@ pub fn apply(
             let end = std::cmp::min((end_index + 1) as u64 * size as u64, control.length);
             let data = fetch(start, end - 1)?;
             if data.len() as u64 != end - start {
-                bail!(
-                    "range {start}-{} veio com {} bytes",
-                    end - 1,
-                    data.len()
-                );
+                bail!("range {start}-{} veio com {} bytes", end - 1, data.len());
             }
             let mut offset = 0usize;
             let mut padded = vec![0u8; size];
@@ -508,7 +505,7 @@ mod tests {
         let count = new.len().div_ceil(blocksize);
         let mut head = String::new();
         head.push_str("zsync: 0.6.2\n");
-        head.push_str(&format!("Filename: test.AppImage\n"));
+        head.push_str("Filename: test.AppImage\n");
         head.push_str(&format!("Blocksize: {blocksize}\n"));
         head.push_str(&format!("Length: {}\n", new.len()));
         head.push_str(&format!("Hash-Lengths: {seq},2,5\n"));

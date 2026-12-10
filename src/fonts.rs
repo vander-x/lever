@@ -114,7 +114,10 @@ mod tests {
 
     #[test]
     fn config_aponta_so_para_os_extras() {
-        let xml = config_xml(Path::new("/home/u/.cache/lever/fonts"), Path::new("/home/u/.cache/lever"));
+        let xml = config_xml(
+            Path::new("/home/u/.cache/lever/fonts"),
+            Path::new("/home/u/.cache/lever"),
+        );
         assert!(xml.contains("/home/u/.cache/lever/fonts"));
         assert!(!xml.contains("/usr/share/fonts"));
     }

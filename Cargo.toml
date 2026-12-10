@@ -1,7 +1,8 @@
 [package]
 name = "lever-core"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
+rust-version = "1.89"
 description = "Integra AppImages ao desktop e mantém as atualizações"
 license = "MIT"
 authors = ["vander-x <263086809+vander-x@users.noreply.github.com>"]
