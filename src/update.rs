@@ -101,6 +101,27 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
+fn agent_no_redirect() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .build();
+        ureq::Agent::new_with_config(config)
+    })
+}
+
+fn retryable(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::StatusCode(code) => *code == 429 || *code >= 500,
+        _ => true,
+    }
+}
+
 /// GET de texto com 3 tentativas e backoff curto (metadados só).
 fn get_text(url: &str) -> Result<String> {
     let mut last: Option<anyhow::Error> = None;
@@ -108,10 +129,12 @@ fn get_text(url: &str) -> Result<String> {
         match agent().get(url).header("User-Agent", UA).call() {
             Ok(mut res) => return Ok(res.body_mut().read_to_string()?),
             Err(e) => {
+                let retry = retryable(&e);
                 last = Some(e.into());
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+                if !retry || attempt == 2 {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
             }
         }
     }
@@ -124,10 +147,12 @@ fn get_bytes(url: &str) -> Result<Vec<u8>> {
         match agent().get(url).header("User-Agent", UA).call() {
             Ok(mut res) => return Ok(res.body_mut().read_to_vec()?),
             Err(e) => {
+                let retry = retryable(&e);
                 last = Some(e.into());
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+                if !retry || attempt == 2 {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
             }
         }
     }
@@ -136,6 +161,13 @@ fn get_bytes(url: &str) -> Result<Vec<u8>> {
 
 /// Última tag de release, lida do HTML (não consome cota da API).
 fn latest_tag(owner: &str, repo: &str, prereleases: bool) -> Result<String> {
+    if !prereleases {
+        // /releases/latest responde 302 com a tag no Location; não seguir o
+        // redirect evita baixar ~344 KB de HTML por app a cada verificação.
+        if let Some(tag) = tag_from_redirect(owner, repo) {
+            return Ok(tag);
+        }
+    }
     let url = if prereleases {
         format!("https://github.com/{owner}/{repo}/releases")
     } else {
@@ -143,6 +175,15 @@ fn latest_tag(owner: &str, repo: &str, prereleases: bool) -> Result<String> {
     };
     let page = get_text(&url).with_context(|| format!("consultar {url}"))?;
     first_tag(&page).context("tag não encontrada na página de releases")
+}
+
+fn tag_from_redirect(owner: &str, repo: &str) -> Option<String> {
+    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+    let res = agent_no_redirect().get(&url).header("User-Agent", UA).call().ok()?;
+    let location = res.headers().get("location")?.to_str().ok()?;
+    let rest = location.split("/releases/tag/").nth(1)?;
+    let tag = rest.split(['?', '#', '/']).next()?;
+    (!tag.is_empty() && !tag.contains('*') && tag.len() < 64).then(|| tag.to_string())
 }
 
 /// Primeira tag de release na página (a mais recente, com ou sem pré-release).
@@ -173,16 +214,18 @@ fn list_assets(owner: &str, repo: &str, tag: &str) -> Result<Vec<String>> {
 
 /// Consulta a última versão disponível sem baixar.
 pub fn latest_version(rec: &AppRecord) -> Result<String> {
+    latest_version_with(rec, crate::settings::Settings::load().include_prereleases)
+}
+
+/// Idem, com o modo pré-release já resolvido pelo chamador (check-all carrega
+/// as settings uma vez, não uma por app).
+pub fn latest_version_with(rec: &AppRecord, prereleases: bool) -> Result<String> {
     let info = rec
         .update_info
         .as_deref()
         .context("app sem informação de atualização")?;
     match parse_source(info).context("formato de update não suportado")? {
-        UpdateSource::Gh(src) => latest_tag(
-            &src.owner,
-            &src.repo,
-            crate::settings::Settings::load().include_prereleases,
-        ),
+        UpdateSource::Gh(src) => latest_tag(&src.owner, &src.repo, prereleases),
         UpdateSource::Zsync(url) => {
             let control = fetch_control(&url)?;
             if let Ok(got) = sha1_file(std::path::Path::new(&rec.appimage_path)) {
@@ -210,12 +253,15 @@ fn parse_source(info: &str) -> Option<UpdateSource> {
         return Some(UpdateSource::Gh(gh));
     }
     // Qualquer host (GitLab, Codeberg, servidor próprio) que publique um
-    // `.zsync` pode ser usado diretamente, sem um formato por forge.
-    if info.starts_with("http://") || info.starts_with("https://") {
+    // `.zsync` pode ser usado diretamente, sem um formato por forge. Só HTTPS:
+    // um AppImage malicioso não deve induzir requisição em texto claro/local.
+    if info.starts_with("https://") {
         return Some(UpdateSource::Zsync(info.trim().to_string()));
     }
     info.strip_prefix("zsync|")
-        .map(|url| UpdateSource::Zsync(url.trim().to_string()))
+        .map(|url| url.trim().to_string())
+        .filter(|url| url.starts_with("https://"))
+        .map(UpdateSource::Zsync)
 }
 
 fn fetch_control(url: &str) -> Result<crate::zsync::Control> {
@@ -498,12 +544,11 @@ fn update_zsync(rec: &AppRecord, url: &str) -> Result<Option<String>> {
     Ok(Some(if version.is_empty() { "latest".into() } else { version }))
 }
 
-/// SHA-1 em hex (zsync usa SHA-1 no cabeçalho).
-/// SHA-256 em hex, lido em blocos.
-fn sha256_file(path: &std::path::Path) -> Result<String> {
+/// Hash em hex, lido em blocos de 64 KB.
+fn hash_file(path: &std::path::Path, alg: &'static ring::digest::Algorithm) -> Result<String> {
     use std::io::Read;
     let mut f = fs::File::open(path)?;
-    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut h = ring::digest::Context::new(alg);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -513,6 +558,14 @@ fn sha256_file(path: &std::path::Path) -> Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn sha256_file(path: &std::path::Path) -> Result<String> {
+    hash_file(path, &ring::digest::SHA256)
+}
+
+fn sha1_file(path: &std::path::Path) -> Result<String> {
+    hash_file(path, &ring::digest::SHA1_FOR_LEGACY_USE_ONLY)
 }
 
 /// Procura o hash do asset num `.sha256`/`SHA256SUMS` (com ou sem nome do arquivo).
@@ -533,22 +586,6 @@ fn hash_from_sums(text: &str, asset: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// SHA-1 lido em blocos: não carrega o AppImage inteiro na memória.
-fn sha1_file(path: &std::path::Path) -> Result<String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path)?;
-    let mut h = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn is_elf(path: &std::path::Path) -> bool {
@@ -757,16 +794,8 @@ fn latest_asset(cache: &mut DetectCache, repo: &str) -> Option<(String, String)>
     if let Some(a) = cache.assets.get(repo) {
         return Some(a.clone());
     }
-    let latest = format!("https://github.com/{repo}/releases/latest");
-    let page = agent().get(&latest)
-        .header("User-Agent", UA)
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
-    // o HTML final contém /releases/tag/<tag>
-    let tag = first_tag(&page).unwrap_or_default();
+    let (owner, name) = repo.split_once('/')?;
+    let tag = latest_tag(owner, name, false).ok()?;
     if tag.is_empty() {
         return None;
     }
@@ -845,11 +874,21 @@ mod tests {
     }
 
     #[test]
-    fn fonte_zsync_aceita_url_direta() {
+    fn fonte_zsync_aceita_url_direta_e_rejeita_http() {
         match parse_source("https://gitlab.com/x/y/-/releases/v1/app.zsync") {
             Some(UpdateSource::Zsync(url)) => assert!(url.ends_with(".zsync")),
-            _ => panic!("URL direta não foi aceita"),
+            _ => panic!("URL direta https não foi aceita"),
         }
+        assert!(parse_source("http://example.com/app.zsync").is_none());
+        assert!(parse_source("zsync|http://example.com/app.zsync").is_none());
+    }
+
+    #[test]
+    fn retry_so_para_5xx_e_429() {
+        assert!(!retryable(&ureq::Error::StatusCode(404)));
+        assert!(!retryable(&ureq::Error::StatusCode(403)));
+        assert!(retryable(&ureq::Error::StatusCode(429)));
+        assert!(retryable(&ureq::Error::StatusCode(503)));
     }
 
     #[test]

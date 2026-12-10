@@ -2,6 +2,7 @@
 
 use iced::widget::{button, checkbox, container, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy)]
@@ -175,63 +176,64 @@ fn build_pal(path: &std::path::Path) -> Pal {
 }
 
 struct CachedPal {
-    stamp: Option<(u128, u128)>,
-    initialized: bool,
+    dirty: bool,
     pal: Pal,
 }
 
 static PAL: OnceLock<std::sync::Mutex<CachedPal>> = OnceLock::new();
+static BASE: AtomicU32 = AtomicU32::new(0);
 
-/// Paleta do tema atual, recalculada quando o tema muda.
+/// Paleta do tema atual. O `env_watch` marca dirty quando o tema muda; assim
+/// cada estilo não faz stat do tema a cada frame.
 pub fn pal() -> Pal {
-    let stamp = theme_stamp();
-    let cell = PAL.get_or_init(|| std::sync::Mutex::new(CachedPal {
-        stamp: None,
-        initialized: false,
-        pal: fallback_pal(),
-    }));
+    let cell = PAL.get_or_init(|| {
+        std::sync::Mutex::new(CachedPal {
+            dirty: true,
+            pal: fallback_pal(),
+        })
+    });
     let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if !c.initialized || c.stamp != stamp {
+    if c.dirty {
         c.pal = build_pal(&theme_file());
-        c.stamp = stamp;
-        c.initialized = true;
+        c.dirty = false;
     }
     c.pal
 }
 
-/// Métricas do desktop: raio de canto do Hyprland e tamanho base do texto.
-#[derive(Clone, Copy)]
-pub struct Metrics {
-    pub radius: f32,
-    pub base: f32,
+/// Chamado pelo watcher quando o tema ou o shell.toml mudam.
+pub fn refresh_theme() {
+    BASE.store(0, Ordering::Relaxed);
+    if let Some(cell) = PAL.get() {
+        if let Ok(mut c) = cell.lock() {
+            c.dirty = true;
+        }
+    }
 }
 
-static METRICS: OnceLock<std::sync::Mutex<(Option<(u128, u128)>, bool, Metrics)>> = OnceLock::new();
+fn base_size() -> f32 {
+    let bits = BASE.load(Ordering::Relaxed);
+    if bits != 0 {
+        return f32::from_bits(bits);
+    }
+    let path = crate::install::home().join(".config/omarchy/shell.toml");
+    let v = shell_base_size(&path);
+    BASE.store(v.to_bits(), Ordering::Relaxed);
+    v
+}
 
-pub fn metrics() -> Metrics {
-    let theme = theme_stamp().unwrap_or_default();
-    let shell = crate::install::home().join(".config/omarchy/shell.toml");
-    let shell_stamp = std::fs::metadata(&shell)
+/// Marca de mudança do shell.toml (tamanho base do texto).
+pub fn shell_stamp() -> u128 {
+    crate::install::home()
+        .join(".config/omarchy/shell.toml")
+        .metadata()
         .and_then(|m| m.modified())
         .ok()
-        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let stamp = Some((theme.0, theme.1 ^ shell_stamp));
-    let cell = METRICS.get_or_init(|| std::sync::Mutex::new((
-        None,
-        false,
-        Metrics { radius: 0.0, base: 12.0 },
-    )));
-    let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if !c.1 || c.0 != stamp {
-        c.2.base = shell_base_size(&shell);
-        c.0 = stamp;
-        c.1 = true;
-    }
-    c.2.radius = hyprland_rounding();
-    c.2
+        .unwrap_or(0)
 }
+
+/// Raio de canto do Hyprland (cache em background).
 
 static RADIUS: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
 static RADIUS_REFRESHING: std::sync::atomic::AtomicBool =
@@ -300,17 +302,17 @@ fn shell_base_size(path: &std::path::Path) -> f32 {
 
 /// Escala um tamanho de fonte do app pelo tamanho base do desktop.
 pub fn px(size: f32) -> f32 {
-    (size * metrics().base / 12.0).max(8.0)
+    (size * base_size() / 12.0).max(8.0)
 }
 
 /// Raio para painéis e cards.
 pub fn radius_panel() -> f32 {
-    metrics().radius
+    hyprland_rounding()
 }
 
 /// Raio para elementos pequenos (pills, botões, inputs).
 pub fn radius_small() -> f32 {
-    metrics().radius.min(4.0)
+    hyprland_rounding().min(4.0)
 }
 
 /// Paleta calculada a partir de um diretório de tema do Omarchy./// Paleta calculada a partir de um diretório de tema do Omarchy.

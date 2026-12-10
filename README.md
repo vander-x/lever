@@ -56,6 +56,7 @@ lever check-all                            # ask upstream for the latest version
 lever update <id>                          # download, verify, replace
 lever revert <id>                          # go back to the previous version
 lever pin <id>                             # stop updating this app
+lever prune [days]                         # delete .old backups older than 30 days
 lever unpin <id>                           # allow updates again
 lever list --json                          # machine-readable state
 lever autodetect --apply                   # find GitHub sources for imported apps
@@ -78,7 +79,7 @@ lever remove <id>                          # undo the integration
 
 ## Status
 
-Early but usable: 57 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG or rasterized from SVG; only a missing/broken icon falls back to the generic mark.
+Early but usable: 58 unit tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG or rasterized from SVG; only a missing/broken icon falls back to the generic mark.
 
 Checks run in parallel (6 workers over a shared connection pool), so checking 18 apps takes about 3.5 s instead of 21 s. Startup does not scan every installed font: the UI uses the embedded Fira Sans, so when `/usr/share/fonts` has huge directories (Noto CJK is ~300 MB) Lever points fontconfig only at a few Noto files (emoji and symbols, plus CJK under a CJK locale). Without that, the text stack reads the whole font set before the first frame, which on a busy HDD takes tens of seconds.
 

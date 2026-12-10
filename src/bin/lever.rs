@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 
 enum Cmd {
@@ -9,6 +9,7 @@ enum Cmd {
     Remove { id: String },
     Pin { id: String },
     Unpin { id: String },
+    Prune { days: u64 },
     Update { id: String },
     UpdateAll,
     Inspect { path: PathBuf },
@@ -36,6 +37,7 @@ fn print_help() {
          \x20 remove <ID>          Remove the app (entry, icon and AppImage)\n\
          \x20 pin <ID>             Stop updating this app\n\
          \x20 unpin <ID>           Allow updates again\n\
+         \x20 prune [DAYS]         Delete .old backups older than DAYS (30)\n\
          \x20 update <ID>          Check and apply an update\n\
          \x20 update-all           Update every app that has an update source\n\
          \x20 inspect <PATH>       Show an AppImage's metadata without integrating\n\
@@ -97,6 +99,13 @@ fn parse_args() -> Result<Cmd> {
         "unpin" => Cmd::Unpin {
             id: need(0, "o id")?,
         },
+        "prune" => Cmd::Prune {
+            days: rest
+                .first()
+                .map(|d| d.parse::<u64>().context("dias inválidos"))
+                .transpose()?
+                .unwrap_or(30),
+        },
         "update" => Cmd::Update {
             id: need(0, "o id")?,
         },
@@ -147,6 +156,7 @@ fn parse_args() -> Result<Cmd> {
         | Cmd::Remove { .. }
         | Cmd::Pin { .. }
         | Cmd::Unpin { .. }
+        | Cmd::Prune { .. }
         | Cmd::Update { .. }
         | Cmd::Check { .. } => {
             if let Some(extra) = rest.get(1) {
@@ -210,6 +220,10 @@ fn main() -> Result<()> {
             rec.pinned = false;
             st.save()?;
             println!("unpinned: {id}");
+        }
+        Cmd::Prune { days } => {
+            let n = lever_core::prune_old(days);
+            println!("removed {n} old backup(s)");
         }
         Cmd::Update { id } => match lever_core::update(&id)? {
             Some(v) => println!("updated {id} -> {v}"),

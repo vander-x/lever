@@ -155,21 +155,11 @@ pub fn set_update(id: &str, repo: &str, pattern: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Consulta a versão mais recente de um app (sem baixar).
-pub fn check(id: &str) -> Result<(String, String)> {
-    let mut st = state::State::load()?;
-    let rec = st
-        .get(id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+/// Compara a versão de um registro com a última release, sem carregar estado.
+fn check_record(rec: &AppRecord, prereleases: bool) -> Result<(String, String)> {
     let cur = rec.version.clone();
-    let latest = update::latest_version(&rec)?;
-    // versão desconhecida ("0"/vazia): adota a atual sem sugerir update falso
+    let latest = update::latest_version_with(rec, prereleases)?;
     if cur.is_empty() || cur == "0" {
-        if let Some(r) = st.get_mut(id) {
-            r.version = latest.clone();
-        }
-        st.save()?;
         return Ok((latest.clone(), latest));
     }
     if update::versions_equal(&cur, &latest) {
@@ -177,6 +167,49 @@ pub fn check(id: &str) -> Result<(String, String)> {
     } else {
         Ok((cur, latest))
     }
+}
+
+/// Consulta a versão mais recente de um app (sem baixar).
+pub fn check(id: &str) -> Result<(String, String)> {
+    let mut st = state::State::load()?;
+    let rec = st
+        .get(id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("app não encontrado: {id}"))?;
+    let prereleases = settings::Settings::load().include_prereleases;
+    let (cur, latest) = check_record(&rec, prereleases)?;
+    // versão desconhecida ("0"/vazia): adota a atual sem sugerir update falso
+    if rec.version.is_empty() || rec.version == "0" {
+        if let Some(r) = st.get_mut(id) {
+            r.version = latest.clone();
+        }
+        st.save()?;
+    }
+    Ok((cur, latest))
+}
+
+/// Remove backups `.old` mais antigos que `days` (0 = nunca). Devolve quantos
+/// saíram. O revert deixa de funcionar depois do prazo, por desenho.
+pub fn prune_old(days: u64) -> usize {
+    use std::time::{Duration, SystemTime};
+    if days == 0 {
+        return 0;
+    }
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for rec in list().unwrap_or_default() {
+        let old = format!("{}.old", rec.appimage_path);
+        let stale = std::fs::metadata(&old)
+            .and_then(|m| m.modified())
+            .map(|m| m < cutoff)
+            .unwrap_or(false);
+        if stale && std::fs::remove_file(&old).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Um app verificado, com a versão nova quando há atualização.
@@ -211,6 +244,7 @@ where
         .into_iter()
         .filter(|a| a.update_info.is_some() && !a.pinned)
         .collect();
+    let prereleases = settings::Settings::load().include_prereleases;
     let total = apps.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -226,7 +260,7 @@ where
                     break;
                 }
                 progress(a, done.fetch_add(1, Ordering::Relaxed), total);
-                match check(&a.id) {
+                match check_record(a, prereleases) {
                     Ok((cur, latest)) if cur != latest => {
                         results.lock().unwrap().push(CheckedApp {
                             id: a.id.clone(),

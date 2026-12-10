@@ -701,12 +701,13 @@ fn env_watch() -> Subscription<Msg> {
     Subscription::run_with(0u8, |_| {
         let (mut tx, rx) = iced::futures::channel::mpsc::channel(4);
         std::thread::spawn(move || {
-            let mut last = (ui::theme_stamp(), i18n::lang());
+            let mut last = (ui::theme_stamp(), i18n::lang(), ui::shell_stamp());
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let now = (ui::theme_stamp(), i18n::lang());
+                let now = (ui::theme_stamp(), i18n::lang(), ui::shell_stamp());
                 if now != last {
                     last = now;
+                    ui::refresh_theme();
                     let _ = tx.try_send(Msg::Tick);
                     if tx.is_closed() {
                         break;
@@ -760,6 +761,8 @@ impl App {
             let _ = tx.try_send(Msg::Loaded(load_items()));
             let imported = crate::import_existing_if_changed().unwrap_or(0);
             let _ = tx.try_send(Msg::Imported(imported));
+            // backups de mais de 30 dias só ocupam disco; o revert recente fica
+            let _ = crate::prune_old(30);
             let _ = tx.try_send(Msg::HandlerState(crate::install::handler_is_default()));
         });
         (app, Task::stream(rx))
