@@ -153,6 +153,7 @@ impl App {
         let sig_label = match sig.as_deref() {
             Some("sha256-ok") => i18n::t("Hash matches (integrity)"),
             Some("pgp-ok") => i18n::t("PGP signature verified"),
+            Some("minisign-ok") => i18n::t("Minisign signature verified"),
             Some("mismatch") => i18n::t("Hash or signature mismatch"),
             Some("unverified") => i18n::t("Signature present, not verified"),
             _ => i18n::t("No embedded signature"),

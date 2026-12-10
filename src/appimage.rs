@@ -226,3 +226,34 @@ pub fn pick_icon_multi<'a>(entries: &'a [Entry], names: &[&str]) -> Option<&'a E
     }
     best
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lixo_squashfs_nao_entra_em_panico() {
+        let dir = std::env::temp_dir().join(format!("lever-sqfs-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..20 {
+            let p = dir.join(format!("f{i}.bin"));
+            let mut bytes = vec![0u8; 4096];
+            for b in &mut bytes {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 33) as u8;
+            }
+            if i == 0 {
+                bytes[0..4].copy_from_slice(b"hsqs");
+                bytes[28] = 4;
+            }
+            std::fs::write(&p, &bytes).unwrap();
+            let _ = find_squashfs_offset(&p);
+            let _ = compression_at(&p, 0);
+            let _ = extract_all(&p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

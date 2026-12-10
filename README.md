@@ -19,7 +19,7 @@ An AppImage is a single file, but a desktop wants more: an entry in the launcher
 
 ## Install
 
-From source (Rust 1.89+, edition 2024):
+From source (Rust 1.92+, edition 2024):
 
 ```bash
 git clone https://github.com/vander-x/lever
@@ -32,6 +32,12 @@ install -Dm644 assets/lever.svg ~/.local/share/icons/hicolor/scalable/apps/lever
 ```
 
 Arch packaging is pending.
+
+### Signatures
+
+Embedded `.sha256_sig` is checked as a SHA-256 hash, a PGP signature (via `gpg`),
+or a minisign signature. For minisign, put the publisher key in
+`~/.config/lever/minisign.pub` or set `LEVER_MINISIGN_PUBKEY` (base64).
 
 ### Daily update notice
 
@@ -79,7 +85,7 @@ lever remove <id>                          # undo the integration
 
 ## Status
 
-Early but usable: 59 unit tests and 2 CLI integration tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG or rasterized from SVG; only a missing/broken icon falls back to the generic mark.
+Early but usable: 61 unit tests and 2 CLI integration tests, used daily on Wayland with 20+ AppImages. Format support is deliberately narrow — type 2 AppImages with SquashFS; anything else is refused with an error instead of guessed. Icons are read as PNG or rasterized from SVG; only a missing/broken icon falls back to the generic mark.
 
 Checks run in parallel (6 workers over a shared connection pool), so checking 18 apps takes about 3.5 s instead of 21 s. Startup does not scan every installed font: the UI uses the embedded Fira Sans, so when `/usr/share/fonts` has huge directories (Noto CJK is ~300 MB) Lever points fontconfig only at a few Noto files (emoji and symbols, plus CJK under a CJK locale). Without that, the text stack reads the whole font set before the first frame, which on a busy HDD takes tens of seconds.
 

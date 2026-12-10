@@ -466,6 +466,7 @@ fn main() -> Result<()> {
             let label = match sig.as_deref() {
                 Some("sha256-ok") => "hash matches (integrity)",
                 Some("pgp-ok") => "PGP signature verified",
+                Some("minisign-ok") => "Minisign signature verified",
                 Some("unverified") => "signature present, not verified",
                 Some("mismatch") => "hash or signature mismatch",
                 _ => "none",

@@ -109,6 +109,7 @@ fn pt(key: &str) -> Option<&'static str> {
         "Launch arguments" => "Argumentos de execução",
         "Hash matches (integrity)" => "Hash confere (integridade)",
         "PGP signature verified" => "Assinatura PGP verificada",
+        "Minisign signature verified" => "Assinatura Minisign verificada",
         "Hash or signature mismatch" => "Hash ou assinatura não confere",
         "Signature present, not verified" => "Assinatura presente, não verificada",
         "No embedded signature" => "Sem assinatura embutida",

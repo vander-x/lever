@@ -57,6 +57,9 @@ pub fn inspect(path: &Path) -> Option<String> {
     if text.starts_with("-----BEGIN PGP SIGNATURE-----") {
         return Some(verify_pgp(&text, &digest));
     }
+    if text.contains("untrusted comment:") {
+        return Some(verify_minisign(&text, digest.as_bytes()));
+    }
     Some("unverified".into())
 }
 
@@ -106,6 +109,43 @@ fn elf_section(data: &[u8], name: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Chave pública minisign: env `LEVER_MINISIGN_PUBKEY` ou
+/// `$XDG_CONFIG_HOME/lever/minisign.pub` (formato do `minisign -G`).
+fn minisign_key() -> Option<String> {
+    if let Ok(key) = std::env::var("LEVER_MINISIGN_PUBKEY")
+        && !key.trim().is_empty()
+    {
+        return Some(key);
+    }
+    std::fs::read_to_string(crate::install::config_home().join("lever/minisign.pub")).ok()
+}
+
+fn verify_minisign(signature: &str, data: &[u8]) -> String {
+    let Some(key_text) = minisign_key() else {
+        return "unverified".into();
+    };
+    verify_minisign_with(signature, data, &key_text)
+}
+
+fn verify_minisign_with(signature: &str, data: &[u8], key_text: &str) -> String {
+    // o arquivo .pub tem "untrusted comment: ..." seguido da base64
+    let key_b64 = key_text
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty() && !line.starts_with("untrusted comment:"))
+        .unwrap_or("");
+    let Ok(key) = minisign_verify::PublicKey::from_base64(key_b64) else {
+        return "unverified".into();
+    };
+    let Ok(signature) = minisign_verify::Signature::decode(signature) else {
+        return "mismatch".into();
+    };
+    match key.verify(data, &signature, true) {
+        Ok(()) => "minisign-ok".into(),
+        Err(_) => "mismatch".into(),
+    }
+}
+
 fn verify_pgp(signature: &str, digest: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
 
@@ -153,7 +193,7 @@ fn verify_pgp(signature: &str, digest: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::inspect;
+    use super::*;
     use std::path::Path;
 
     fn synthetic_elf(hex: &[u8; 64]) -> Vec<u8> {
@@ -208,6 +248,17 @@ mod tests {
         std::fs::write(&p, &elf).unwrap();
         assert_eq!(inspect(&p), Some("mismatch".into()));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn minisign_verifica_e_rejeita() {
+        const KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        let sig = "untrusted comment: signature from minisign secret key\n\
+RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+trusted comment: timestamp:1633700835\tfile:test\tprehashed\n\
+wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
+        assert_eq!(verify_minisign_with(sig, b"test", KEY), "minisign-ok");
+        assert_eq!(verify_minisign_with(sig, b"other", KEY), "mismatch");
     }
 
     #[test]
