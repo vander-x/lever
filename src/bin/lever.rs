@@ -30,7 +30,7 @@ fn print_help() {
          \x20 open <PATH>          Open (integrate) the given AppImage\n\
          \x20 revert <ID>          Go back to the previously saved version\n\
          \x20 list [--json]        List integrated AppImages\n\
-         \x20 remove <ID>          Remove the integration\n\
+         \x20 remove <ID>          Remove the app (entry, icon and AppImage)\n\
          \x20 update <ID>          Check and apply an update\n\
          \x20 update-all           Update every app that has an update source\n\
          \x20 inspect <PATH>       Show an AppImage's metadata without integrating\n\

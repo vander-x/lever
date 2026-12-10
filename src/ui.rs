@@ -47,10 +47,6 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-fn luminance(c: Color) -> f32 {
-    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
-}
-
 /// Contraste WCAG 2.1 entre duas cores opacas.
 pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     fn chan(c: f32) -> f32 {
@@ -153,10 +149,6 @@ fn parse_colors(path: &std::path::Path) -> std::collections::HashMap<String, Str
     map
 }
 
-fn parse_colors_file(path: &std::path::Path) -> std::collections::HashMap<String, String> {
-    parse_colors(path)
-}
-
 fn fallback_pal() -> Pal {
     Pal {
         window: hex("#0B0C16", Color::from_rgb8(11, 12, 22)),
@@ -172,44 +164,14 @@ fn fallback_pal() -> Pal {
     }
 }
 
+/// Paleta do runtime: a mesma que o `lever contrast` audita. Antes esta função
+/// repetia a construção sem `ensure_contrast`, então um tema como o White
+/// (`dark_foreground` igual ao `lighter_background`) escondia todo texto
+/// secundário na GUI enquanto a auditoria dizia 4,66:1.
 fn build_pal(path: &std::path::Path) -> Pal {
-    let fallback = fallback_pal();
-    let c = parse_colors_file(path);
-    if c.is_empty() {
-        return fallback;
-    }
-    let get = |k: &str, def: Color| c.get(k).map(|v| hex(v, def)).unwrap_or(def);
-
-    let window = get("background", fallback.window);
-    let surface = get("lighter_background", mix(window, fallback.text, 0.06));
-    let surface_hi = get("selection", mix(window, fallback.text, 0.12));
-    let text = get("foreground", fallback.text);
-    let text_dim = get("dark_foreground", mix(text, window, 0.45));
-    let accent = get("accent", fallback.accent);
-
-    Pal {
-        window,
-        surface,
-        surface_hi,
-        border: mix(window, text, 0.16),
-        text,
-        text_dim,
-        accent,
-        on_accent: readable_on(
-            accent,
-            Color::from_rgb8(8, 10, 12),
-            Color::from_rgb8(250, 250, 252),
-            if luminance(accent) > 0.5 { Color::BLACK } else { Color::WHITE },
-            MIN_CONTRAST,
-        ),
-        danger: {
-            let c = get("red", fallback.danger);
-            // alguns temas usam "red" para outra cor (ex.: verde neon)
-            let c = if c.g > c.r * 1.1 { hex("#ff5f66", fallback.danger) } else { c };
-            readable_on_both(window, surface, c, text, MIN_CONTRAST)
-        },
-        success: get("green", fallback.success),
-    }
+    path.parent()
+        .and_then(palette_for)
+        .unwrap_or_else(fallback_pal)
 }
 
 struct CachedPal {
@@ -549,7 +511,7 @@ pub fn ghost(_t: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: bg,
         text_color: if matches!(status, button::Status::Disabled) {
-            mix(p.text_dim, p.window, 0.4)
+            p.text_dim
         } else {
             p.text
         },
@@ -684,5 +646,24 @@ mod tests {
         assert!(contrast_ratio(dim, bg) < MIN_CONTRAST);
         let fixed = ensure_contrast(dim, bg, Color::WHITE, MIN_CONTRAST);
         assert!(contrast_ratio(fixed, bg) >= MIN_CONTRAST);
+    }
+
+    #[test]
+    fn paleta_runtime_corrige_texto_apagado_do_tema() {
+        // O tema White real tem dark_foreground == lighter_background (#c0c0c0).
+        let dir = std::env::temp_dir().join(format!("lever-pal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("colors.toml"),
+            "background = \"#ffffff\"\nlighter_background = \"#c0c0c0\"\n\
+             foreground = \"#000000\"\ndark_foreground = \"#c0c0c0\"\n",
+        )
+        .unwrap();
+        let p = build_pal(&dir.join("colors.toml"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            contrast_ratio(p.text_dim, p.surface) >= MIN_CONTRAST,
+            "text_dim {p:?} continua apagado sobre o card"
+        );
     }
 }

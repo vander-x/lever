@@ -73,9 +73,10 @@ pub fn integrate(path: &Path) -> Result<AppRecord> {
 /// `.old` e os dados que o app deixou nas pastas XDG.
 pub fn remove(id: &str, purge: bool) -> Result<()> {
     let mut st = state::State::load()?;
-    let cfg = settings::Settings::load();
     if let Some(rec) = st.get(id).cloned() {
-        install::unintegrate(&rec, cfg.delete_file_on_remove || purge)?;
+        // Remover a integração apaga o AppImage e o backup .old: era o que o
+        // usuário pedia ao clicar em Remover, sem um toggle escondido.
+        install::unintegrate(&rec, true)?;
         if purge {
             data::purge(&rec);
         }

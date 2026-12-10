@@ -12,8 +12,6 @@ pub struct Settings {
     pub move_on_integrate: bool,
     /// Gerenciar AppImages que estão fora da pasta padrão.
     pub manage_outside_folder: bool,
-    /// Apagar o AppImage ao remover a integração.
-    pub delete_file_on_remove: bool,
     /// Verificar atualizações ao abrir a GUI.
     pub check_updates_on_start: bool,
     /// Notificar quando houver atualização (timer diário).
@@ -29,7 +27,6 @@ impl Default for Settings {
             appimages_folder: "~/AppImages".into(),
             move_on_integrate: true,
             manage_outside_folder: true,
-            delete_file_on_remove: false,
             check_updates_on_start: false,
             notify_updates: true,
             auto_detect_source: true,

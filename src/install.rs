@@ -339,6 +339,28 @@ pub fn refresh_caches() {
         .status();
 }
 
+const HANDLER: &str = "lever-handler.desktop";
+
+fn mime_default(mime: &str) -> Option<String> {
+    let out = Command::new("xdg-mime")
+        .args(["query", "default", mime])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// O Lever já é o app padrão para abrir .AppImage?
+///
+/// O tipo novo manda; o antigo só é consultado quando o primeiro está vazio.
+pub fn handler_is_default() -> bool {
+    match mime_default("application/vnd.appimage") {
+        Some(default) => default == HANDLER,
+        None => mime_default("application/x-appimage").as_deref() == Some(HANDLER),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::safe_icon_name;
@@ -350,6 +372,35 @@ mod tests {
         let handler = include_str!("../assets/lever-handler.desktop");
         assert!(handler.contains("MimeType=application/vnd.appimage;application/x-appimage;"));
         assert!(handler.contains("Exec=lever-gui --open %f"));
+    }
+
+    #[test]
+    fn remover_apaga_appimage_e_backup_old() {
+        let dir = std::env::temp_dir().join(format!("lever-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("x.AppImage");
+        std::fs::write(&app, b"binario").unwrap();
+        std::fs::write(dir.join("x.AppImage.old"), b"anterior").unwrap();
+        std::fs::write(dir.join("x.desktop"), b"[Desktop Entry]").unwrap();
+        let rec = crate::state::AppRecord {
+            id: "x".into(),
+            name: "X".into(),
+            version: "1".into(),
+            appimage_path: app.to_string_lossy().into(),
+            desktop_path: dir.join("x.desktop").to_string_lossy().into(),
+            icon_name: "x".into(),
+            icon_path: None,
+            update_info: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            signature: None,
+            previous_version: None,
+        };
+        super::unintegrate(&rec, true).unwrap();
+        assert!(!app.exists(), "AppImage continuou no disco");
+        assert!(!dir.join("x.AppImage.old").exists(), ".old continuou no disco");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

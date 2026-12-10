@@ -125,6 +125,10 @@ fn pt(key: &str) -> Option<&'static str> {
         }
         "Register .AppImage handler" => "Abrir .AppImage com o Lever",
         "Register" => "Registrar",
+        "Registered" => "Registrado",
+        "could not register the .AppImage handler" => {
+            "não foi possível registrar o handler de .AppImage"
+        }
         "Change folder" => "Trocar pasta",
         "Default" => "Padrão",
         "AppImages folder reset to the default" => {
@@ -136,13 +140,10 @@ fn pt(key: &str) -> Option<&'static str> {
         }
         "Remove" => "Remover",
         "Remove {}?" => "Remover {}?",
-        "The launcher entry (.desktop), the icon and Lever's record are removed." => {
-            "O atalho (.desktop), o ícone e o registro do Lever são removidos."
+        "The launcher entry (.desktop), the icon, Lever's record and the AppImage are removed." => {
+            "O atalho (.desktop), o ícone, o registro do Lever e o AppImage são removidos."
         }
-        "The AppImage and its .old backup are deleted from disk." => {
-            "O AppImage e o backup .old são apagados do disco."
-        }
-        "The AppImage stays on disk." => "O AppImage permanece no disco.",
+        "The .old backup is deleted too." => "O backup .old também é apagado.",
         "Also delete all app data" => "Apagar também todos os dados do app",
         "No app data found." => "Nenhum dado do app encontrado.",
         "Confirm" => "Confirmar",
@@ -174,8 +175,6 @@ fn pt(key: &str) -> Option<&'static str> {
         "Allow integrating AppImages from any directory" => {
             "Permite integrar AppImages de qualquer diretório"
         }
-        "Delete file on remove" => "Apagar arquivo ao remover",
-        "Also remove the .AppImage from disk" => "Remove também o .AppImage do disco",
         "UPDATES" => "ATUALIZAÇÕES",
         "Check on start" => "Verificar ao abrir",
         "Query GitHub when Lever starts" => "Consulta o GitHub quando o Lever inicia",

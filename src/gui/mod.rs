@@ -247,6 +247,7 @@ pub struct App {
     opt_sig: Option<String>,
     opt_prev: Option<String>,
     updated: std::collections::HashSet<String>,
+    handler_registered: bool,
     last_size: (f32, f32),
     progress_id: Option<String>,
     progress_label: Option<String>,
@@ -314,6 +315,7 @@ impl App {
             opt_sig: None,
             opt_prev: None,
             updated: std::collections::HashSet::new(),
+            handler_registered: false,
             last_size: saved_window_size(),
             progress_id: None,
             progress_label: None,
@@ -342,7 +344,6 @@ impl Default for App {
 pub enum Toggle {
     Move,
     ManageOutside,
-    DeleteOnRemove,
     CheckOnStart,
     Notify,
     AutoDetect,
@@ -415,6 +416,8 @@ pub enum Msg {
     ConfirmOpen,
     CancelOpen,
     RegisterHandler,
+    /// Resultado da consulta de quem é o app padrão para .AppImage.
+    HandlerState(bool),
     ShowSettings,
     ShowList,
     Toggle(Toggle, bool),
@@ -732,6 +735,7 @@ impl App {
             let _ = tx.try_send(Msg::Loaded(load_items()));
             let imported = crate::import_existing_if_changed().unwrap_or(0);
             let _ = tx.try_send(Msg::Imported(imported));
+            let _ = tx.try_send(Msg::HandlerState(crate::install::handler_is_default()));
         });
         (app, Task::stream(rx))
     }
@@ -1300,18 +1304,32 @@ impl App {
                 Task::none()
             }
             Msg::RegisterHandler => {
-                let _ = std::process::Command::new("xdg-mime")
+                let ok = std::process::Command::new("xdg-mime")
                     .args([
                         "default",
                         "lever-handler.desktop",
                         "application/vnd.appimage",
                         "application/x-appimage",
                     ])
-                    .status();
-                let _ = std::process::Command::new("update-desktop-database")
-                    .arg(crate::install::desktop_dir())
-                    .status();
-                self.say(i18n::t("Lever is now the handler for .AppImage files"))
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    let _ = std::process::Command::new("update-desktop-database")
+                        .arg(crate::install::desktop_dir())
+                        .status();
+                }
+                // o botão só vira "Registrado" se o padrão realmente mudou
+                self.handler_registered = crate::install::handler_is_default();
+                if self.handler_registered {
+                    self.notice(i18n::t("Lever is now the handler for .AppImage files"))
+                } else {
+                    self.notice(i18n::t("could not register the .AppImage handler"))
+                }
+            }
+            Msg::HandlerState(ok) => {
+                self.handler_registered = ok;
+                Task::none()
             }
             Msg::OpenFolder(dir) => {
                 let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
@@ -1323,7 +1341,12 @@ impl App {
             }
             Msg::ShowSettings => {
                 self.mode = Mode::Settings;
-                Task::none()
+                // xdg-mime leva ~55 ms; fora da thread da UI para o menu abrir
+                // na hora e o botão corrigir o estado quando a resposta chega.
+                Task::perform(
+                    async { crate::install::handler_is_default() },
+                    Msg::HandlerState,
+                )
             }
             Msg::ShowList => {
                 self.mode = Mode::List;
@@ -1333,7 +1356,6 @@ impl App {
                 match which {
                     Toggle::Move => self.settings.move_on_integrate = value,
                     Toggle::ManageOutside => self.settings.manage_outside_folder = value,
-                    Toggle::DeleteOnRemove => self.settings.delete_file_on_remove = value,
                     Toggle::CheckOnStart => self.settings.check_updates_on_start = value,
                     Toggle::Notify => self.settings.notify_updates = value,
                     Toggle::AutoDetect => self.settings.auto_detect_source = value,
@@ -1895,12 +1917,6 @@ impl App {
         let item = self.items.iter().find(|i| i.id == id);
         let name = item.map(|i| i.name.clone()).unwrap_or_else(|| id.clone());
         let file = item.map(|i| i.file.clone()).unwrap_or_default();
-        let delete_file = self.settings.delete_file_on_remove || self.confirm_purge;
-        let consequence = if delete_file {
-            i18n::t("The AppImage and its .old backup are deleted from disk.")
-        } else {
-            i18n::t("The AppImage stays on disk.")
-        };
 
         let mut shown: Vec<String> = self
             .confirm_paths
@@ -1944,11 +1960,13 @@ impl App {
                 tx(file).size(ui::px(12.0)).color(p.text_dim),
                 Space::new().height(6),
                 tx(i18n::t(
-                    "The launcher entry (.desktop), the icon and Lever's record are removed."
+                    "The launcher entry (.desktop), the icon, Lever's record and the AppImage are removed."
                 ))
                 .size(ui::px(12.0))
                 .color(p.text_dim),
-                tx(consequence).size(ui::px(12.0)).color(p.text_dim),
+                tx(i18n::t("The .old backup is deleted too."))
+                    .size(ui::px(12.0))
+                    .color(p.text_dim),
                 Space::new().height(8),
                 data,
                 Space::new().height(8),
@@ -2264,12 +2282,6 @@ impl App {
                     self.settings.manage_outside_folder,
                     Toggle::ManageOutside,
                 ),
-                Self::setting_row(
-                    i18n::t("Delete file on remove"),
-                    i18n::t("Also remove the .AppImage from disk"),
-                    self.settings.delete_file_on_remove,
-                    Toggle::DeleteOnRemove,
-                ),
             ],
         );
 
@@ -2285,10 +2297,17 @@ impl App {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(tx(i18n::t("Register")).size(ui::px(12.0)))
-                        .on_press(Msg::RegisterHandler)
-                        .padding([6, 10])
-                        .style(ui::ghost),
+                    button(tx(i18n::t(if self.handler_registered {
+                        "Registered"
+                    } else {
+                        "Register"
+                    }))
+                    .size(ui::px(12.0)))
+                    .on_press_maybe(
+                        (!self.handler_registered).then_some(Msg::RegisterHandler),
+                    )
+                    .padding([6, 10])
+                    .style(ui::ghost),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -2463,6 +2482,17 @@ mod tests {
     }
 
     #[test]
+    fn handler_registrado_renderiza_ajustes_desabilitado() {
+        let mut app = App::default();
+        app.mode = Mode::Settings;
+        let _ = app.update(Msg::HandlerState(true));
+        assert!(app.handler_registered);
+        let _ = app.view();
+        let _ = app.update(Msg::HandlerState(false));
+        assert!(!app.handler_registered);
+    }
+
+    #[test]
     fn menu_de_linha_e_barra_de_erro_renderizam() {        let mut app = App::default();
         app.loaded = true;
         app.expanded = Some("x".into());
@@ -2472,7 +2502,7 @@ mod tests {
         app.error = None;
         app.confirm = Some("x".into());
         let _ = app.view();
-        app.settings.delete_file_on_remove = true;
+        app.confirm_purge = true;
         let _ = app.view();
     }
 
